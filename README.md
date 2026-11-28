@@ -1,93 +1,94 @@
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 # Hermes-Patch.Dispatching-Spawn
 
-给 Hermes 原生 Kanban 增加**持久会话路由**：任务卡可以指定一个具名持久会话来执行——任务历史全部留在该会话里，任务完成后可以继续人工使用，同项目的后续新卡继续进同一会话。无指定的卡**完全保持原生行为**（每次执行新建 worker 会话）。
+Persistent named-session routing for Hermes's native Kanban: a card can name the durable session it executes in — the full task history stays in that session, the session remains usable for human work after the task completes, and later cards of the same project keep landing in the same session. Cards without the header keep stock behaviour entirely (a fresh worker session per execution).
 
-- 上游基线：[NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) `v0.23.4` @ `8fc037444731`（见 `patches/manifest.json`）
-- 形态：纯源码补丁（`git am` 应用），不引入第二个插件开关
-- 状态：**v0.1.0 预发布**——单元/集成测试通过，整机验收（真实 gateway 起卡执行）尚未执行，见[已知限制](#已知限制-v010)
+- Upstream baseline: [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) `v0.23.4` @ `8fc037444731` (see `patches/manifest.json`)
+- Form: a pure source patch (applied with `git am`); no second plugin toggle
+- Status: **v0.1.0 prerelease** — unit/integration tests pass; full-machine acceptance (a real gateway running a card end to end) has not been executed, see [Known Limitations](#known-limitations-v010)
 
-## 用法
+## Usage
 
-在任务卡描述的**第一行**（到第一个空行为止的头部区）写：
+On the **first line** of a card's description (the header block, up to the first blank line), write:
 
 ```text
-Session: GW宣传设计
+Session: My Project Design
 
-（以下是任务正文……）
+(The task body follows…)
 ```
 
-行为：
+Behaviour:
 
-| 情形 | 处理 |
+| Case | Handling |
 |---|---|
-| 头部无 `Session:` | 原生行为，零影响 |
-| 指定名称，该 profile 内唯一活跃匹配 | 复用该会话（压缩续接 `"#N"` 视为同一逻辑会话） |
-| 指定名称，不存在 | 新建普通**可见**持久会话（以该名称命名） |
-| 同名多条（非压缩续接） | 停下报歧义，不猜（比原生"取最新"更严） |
-| 同会话忙（正在执行或已预留的 attempt） | 卡保持 `ready`，不认领、不 spawn、不进 running、不烧预算；板上记录 `skipped_session_route` 事件，下个派发周期重查 |
-| 格式错误（空值/多个不一致头） | 卡不动 + 明确报错事件 |
+| No `Session:` header | Stock behaviour, zero impact |
+| Name resolves to a unique live session in the profile | Reuse that session (a compression continuation `"#N"` counts as the same logical session) |
+| Name does not exist | Create a normal **visible** durable session titled with the name |
+| Multiple same-name sessions (not one compression lineage) | Stop and report ambiguity — no guessing (stricter than the stock latest-wins rule) |
+| The session is busy (an executing or reserved attempt) | The card stays `ready`: not claimed, not spawned, not running, no execution budget; a `skipped_session_route` event lands on the board and the next dispatch tick re-checks |
+| Malformed header (empty value / conflicting headers) | The card does not move + an explicit error event |
 
-`Session:` 解析为**精确字符串匹配**，区分大小写、行首无空白，不做自然语言推断。
+`Session:` parsing is an exact string match: case-sensitive, no leading whitespace, no natural-language inference.
 
-## 安装
+## Install
 
 ```bash
-./scripts/apply.sh            # 默认 ~/.hermes/hermes-agent；或传你的 Hermes 检出路径
+./scripts/apply.sh            # defaults to ~/.hermes/hermes-agent; or pass your Hermes checkout
 ./scripts/apply.sh /path/to/hermes-agent
 ```
 
-脚本会：核验检出在钉定基线上且目标文件无本地修改 → `git am` 应用补丁序列 → 逐文件哈希核验（`patches/manifest.json`）。应用后**重启 Hermes gateway** 才会加载补丁代码。
+The script verifies the checkout is exactly the pinned baseline with clean target files, applies the patch series with `git am`, then re-verifies every patched file's SHA-256 against `patches/manifest.json`. **Restart the Hermes gateway** after applying so the patched code is loaded.
 
-## 验证
+## Verify
 
 ```bash
-# 部署层 fail-closed 检查：所有补丁文件的 SHA-256 与 manifest 一致
+# Deployment-layer fail-closed check: every patched file's SHA-256 matches the manifest
 ./scripts/verify.py
 ./scripts/verify.py --hermes-root /path/to/hermes-agent
 
-# 测试（在已应用补丁的 Hermes 检出上跑）
+# Tests (run against a patched Hermes checkout)
 cd /path/to/hermes-agent
 python3 -m pytest tests/hermes_cli/test_kanban_session_route.py tests/hermes_cli/test_kanban_dispatch_session_route.py
 ```
 
-`verify.py` 退出非零 = 补丁不在位（例如 `hermes update` 覆盖了源码）。**这是停用信号的检查**：补丁失效后原生不识别 `Session:` 头，指定会话的卡会静默按原生新会话派发——升级后请先跑 `verify.py`，未通过则停止自动派发指定会话的卡（本补丁的 fail-closed 语义在受理层也内建：预留不匹配直接拒绝，不回落）。
+`verify.py` exits non-zero when the patch is not in place (for example, after a `hermes update` overwrote the sources). **That is the disable signal**: with the patch gone, the stock dispatcher no longer recognises `Session:` headers and routed cards would silently fall back to fresh sessions — after any upgrade, run `verify.py` first and stop auto-dispatching routed cards while it fails (the patch's fail-closed semantics are also built into admission: a reservation mismatch refuses the run instead of falling back).
 
-## 回退
+## Rollback
 
 ```bash
-./scripts/rollback.sh         # git am --abort（半应用）或回退补丁提交到基线
+./scripts/rollback.sh         # git am --abort (half-applied) or reset the patch commits back to the baseline
 ```
 
-## 机制（速览）
+## Mechanism (at a glance)
 
 ```
-卡(ready) → dispatch 准入门 → claim → spawn 递交员 → owner 受理 → 会话执行 → 释放
-              │                                        │                │
-              ├─ 原子预留（跨板共享的 kanban-routes.db，   ├─ 复核预留      ├─ worker 完成时释放
-              │  键 = profile + 路由名，token CAS）        ├─ 解析/新建会话 ├─ dispatcher sweep 兜底
-              └─ 冲突 → 保持 ready + skip 事件             └─ 冻结绑定到 run
+card(ready) → dispatch gate → claim → spawn submitter → owner admission → session execution → release
 ```
 
-- **历史共享、控制逐次绑定**：需求/讨论/结果留在持久会话；卡 ID、run、claim_lock、工具与预算按本次执行注入（冻结到 `task_runs.metadata`），任务结束不留控制权残留，人工续聊不受影响
-- **重试幂等**：同一 attempt 重连沿用冻结的会话 ID；冻结会话消失时停下告警（不自动迁移，防重复执行副作用）
-- 详细设计：`docs/DESIGN.md`
+- **Dispatch gate**: an atomic reservation (key = assignee profile + route name, holder-token CAS) in one board-shared `kanban-routes.db`, taken *before* the claim; a busy route leaves the card `ready` with a skip event
+- **Owner admission**: re-checks the reservation for this exact attempt, resolves or creates the named session, then freezes the binding and the execution policy to the run
+- **Release**: when the worker records its result (the session submit queue serialises successor turns); the dispatcher sweep clears dead reservations as the backstop
+- **Shared history, per-attempt control**: requirements, discussion and results stay in the durable session; the card id, run, claim lock, tools and budget are injected per execution (frozen into `task_runs.metadata`), leaving no control residue after the task — human turns are unaffected
+- **Idempotent retries**: a reconnect of the same attempt reuses the frozen session id; a vanished frozen session stops the attempt (no auto-migration, to avoid repeating side effects)
+- Full design: `docs/DESIGN.md` (Chinese)
 
-## 已知限制（v0.1.0）
+## Known Limitations (v0.1.0)
 
-- **未做整机验收**：44 项单元/集成测试（真实 SQLite 板库）通过，原生 kanban 测试批次回归无补丁引入的失败；但"真实 gateway + 真实 worker 全链路"（设计文档 §9 验收矩阵）尚未执行——按项目流程，整机验收方案确认后才执行
-- 归档会话处置（仅归档匹配存在时拒绝 `session_route_archived`）为保守实现，最终语义待项目侧裁决
-- 跨板互斥依赖各板 dispatcher tick 的 sweep 清理死预留；某板 dispatcher 长期停止时其预留会滞留（不影响正确性，只影响该路由名的释放时效）
-- 本补丁只保证 `dispatch_once` 共用路径的准入语义（gateway 自动派发、CLI 手动 `hermes kanban dispatch`、dashboard 直调入口实际全部经过该函数）
+- **Full-machine acceptance not executed**: 44 unit/integration tests (real SQLite boards) pass and the native kanban regression batch shows no patch-introduced failures; the "real gateway + real worker end-to-end" matrix (design doc §9) is still pending — per project process it runs only after the acceptance plan is confirmed
+- Archived-session handling (refusing when only an archived match exists, `session_route_archived`) is a conservative implementation; the final semantics await a project-side ruling
+- Cross-board mutual exclusion depends on each board dispatcher's sweep tick to clear dead reservations; a board whose dispatcher stops for a long time leaves its reservations stale (correctness is unaffected, only the release timing of that route name)
+- The patch guarantees admission semantics on the shared `dispatch_once` path (gateway auto-dispatch, manual CLI `hermes kanban dispatch` and the dashboard entry all go through that function)
 
-## 仓库结构
+## Repository layout
 
 ```
-patches/    git format-patch 序列 + manifest.json（基线与逐文件哈希）
-tests/      补丁测试（对已应用补丁的 Hermes 检出运行）
+patches/    git format-patch series + manifest.json (baseline and per-file hashes)
+tests/      patch tests (run against a patched Hermes checkout)
 scripts/    apply.sh / verify.py / rollback.sh
-docs/       技术设计
+docs/       technical design
 ```
 
-## 许可
+## License
 
-补丁代码 MIT（Annipu Technology），见 `LICENSE`；上游 Hermes 为 MIT（Nous Research），见 `NOTICE`。本仓库不再分发上游源码树，应用补丁需要你自己的基线检出。
+Patch code MIT (Annipu Technology), see `LICENSE`; upstream Hermes is MIT (Nous Research), see `NOTICE`. This repository does not redistribute the upstream source tree — applying the patch requires your own checkout of the pinned baseline.
