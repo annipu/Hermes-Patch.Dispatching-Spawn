@@ -1,0 +1,429 @@
+From 58f655315a92d01dd93f9dd4b8cf4fc7b0179eb0 Mon Sep 17 00:00:00 2001
+From: "Hermes (Annipu)" <hermes@annipu.local>
+Date: Sat, 28 Nov 2026 23:06:12 +0800
+Subject: [PATCH 2/3] feat(kanban): dispatcher admission gate for named-session
+ cards
+
+The gate runs before the claim: a busy or malformed route leaves the card
+ready, unclaimed, unbilled (skipped_session_route bucket + deduplicated
+per-task event). A free route is reserved atomically, bound to the claim
+once the CAS wins, and released on every path where the attempt fails
+before the worker runs. Dry runs probe read-only. The reclaim phase sweeps
+reservations whose run row is gone or terminal. Cards without a header
+keep stock behaviour byte-for-byte.
+---
+ hermes_cli/kanban_db_dispatch.py              | 135 +++++++++++
+ .../test_kanban_dispatch_session_route.py     | 212 ++++++++++++++++++
+ 2 files changed, 347 insertions(+)
+ create mode 100644 tests/hermes_cli/test_kanban_dispatch_session_route.py
+
+diff --git a/hermes_cli/kanban_db_dispatch.py b/hermes_cli/kanban_db_dispatch.py
+index c3066fa2e32..18cb00a7c03 100644
+--- a/hermes_cli/kanban_db_dispatch.py
++++ b/hermes_cli/kanban_db_dispatch.py
+@@ -151,6 +151,13 @@ class DispatchResult:
+     """Memory pressure that restricted this tick: ``"critical"`` (no new
+     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
+     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
++    skipped_session_route: list[tuple[str, str]] = field(default_factory=list)
++    """``(task_id, reason)`` cards whose named session route was busy or
++    malformed (Dispatching-Spawn patch): the card stays ``ready``, unclaimed
++    and unbilled, retried on a later tick."""
++    session_routes_swept: int = 0
++    """Dead route reservations removed from the shared routes db this tick
++    (Dispatching-Spawn patch)."""
+ 
+ 
+ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
+@@ -2050,6 +2057,110 @@ def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -
+         return spawn_fn(task, workspace)
+ 
+ 
++# ── Dispatching-Spawn patch: persistent-session routing admission ──────────
++
++
++@dataclass
++class _RouteHold:
++    """One dispatcher-tick hold on a card's named session route."""
++
++    profile: str
++    route_key: str
++    name: str
++    token: Optional[str] = None  # None in a dry-run probe
++
++
++def _session_route_admission(conn, task_id, assignee, result, *, dry_run, board):
++    """Reserve the card's named session route before the claim (admission gate).
++
++    Returns the :class:`_RouteHold` to carry through claim and spawn, ``None``
++    to skip this tick (the route is busy or the header is malformed — the card
++    stays ``ready``, unclaimed, unbilled), or ``False`` for a card without a
++    ``Session:`` header (stock behaviour, no new state).
++    """
++    from hermes_cli.kanban_session_route import RouteReservations, parse_session_header, route_key_for
++    task = _kb.get_task(conn, task_id)
++    header = parse_session_header(task.body if task is not None else None)
++    if not header.specified:
++        return False
++    if header.error is not None or header.name is None:
++        if header.error is not None:
++            result.skipped_session_route.append((task_id, "invalid_header"))
++            if not dry_run:
++                _write_route_skip_event(conn, task_id, "invalid_header", {"reason": header.error})
++        return None
++    name = header.name
++    reservations = RouteReservations()
++    route_key = route_key_for(header.name)
++    if dry_run:
++        # A dry-run tick reports, it never mutates: the holder probe reads only.
++        holder = reservations.find(profile=assignee, route_key=route_key)
++        if holder is not None:
++            result.skipped_session_route.append((task_id, "busy"))
++            return None
++        return _RouteHold(profile=assignee, route_key=route_key, name=header.name)
++    token, holder = reservations.try_reserve(profile=assignee, route_key=route_key,
++                                              board=board, task_id=task_id)
++    if token is None:
++        result.skipped_session_route.append((task_id, "busy"))
++        _write_route_skip_event(conn, task_id, "busy", {
++            "route_name": header.name,
++            "holder": {k: holder.get(k) for k in ("board", "task_id", "run_id", "session_id")
++                       if holder.get(k) is not None},
++        })
++        return None
++    return _RouteHold(profile=assignee, route_key=route_key, name=header.name, token=token)
++
++
++def _write_route_skip_event(conn, task_id, reason, payload):
++    """Per-task skip event, deduplicated like ``skipped_nonspawnable``: one row
++    per distinct reason+detail (a busy route re-reports only when the occupant
++    changes), never one row per tick forever."""
++    with _kb.write_txn(conn):
++        last = conn.execute(
++            "SELECT kind, payload FROM task_events WHERE task_id = ? "
++            "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
++        body = dict(payload, skip=reason)
++        if (last is None or last["kind"] != "skipped_session_route"
++                or last["payload"] != _kb._json_or_null(body)):
++            _kb._append_event(conn, task_id, "skipped_session_route", body)
++
++
++def _bind_route_attempt(hold: _RouteHold, claimed) -> None:
++    from hermes_cli.kanban_session_route import RouteReservations
++    try:
++        RouteReservations().bind_attempt(profile=hold.profile, route_key=hold.route_key,
++                                         task_id=claimed.id, run_id=claimed.current_run_id,
++                                         claim_lock=claimed.claim_lock, token=hold.token)
++    except Exception:
++        _kb._log.warning("kanban dispatcher: route attempt bind failed for %s", claimed.id, exc_info=True)
++
++
++def _release_route_hold(route_hold) -> None:
++    """Give back a reservation whose claim lost the card (holder token CAS)."""
++    if not isinstance(route_hold, _RouteHold) or route_hold.token is None:
++        return
++    from hermes_cli.kanban_session_route import RouteReservations
++    try:
++        RouteReservations().release(profile=route_hold.profile, route_key=route_hold.route_key,
++                                    token=route_hold.token)
++    except Exception:
++        _kb._log.warning("kanban dispatcher: route release failed", exc_info=True)
++
++
++def _release_route_attempt(route_hold, claimed) -> None:
++    """Release by attempt identity after a workspace/spawn failure closed the run."""
++    if not isinstance(route_hold, _RouteHold):
++        return
++    from hermes_cli.kanban_session_route import RouteReservations
++    try:
++        RouteReservations().release_attempt(profile=route_hold.profile, route_key=route_hold.route_key,
++                                            task_id=claimed.id, run_id=claimed.current_run_id,
++                                            claim_lock=claimed.claim_lock)
++    except Exception:
++        _kb._log.warning("kanban dispatcher: route release failed for %s", claimed.id, exc_info=True)
++
++
+ def _dispatch_lane_task(
+     conn: sqlite3.Connection,
+     row: sqlite3.Row,
+@@ -2113,6 +2224,13 @@ def _dispatch_lane_task(
+                 _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+         return False
+ 
++    # Dispatching-Spawn patch: the named-session admission gate runs before the
++    # claim (D10/D11): a busy or malformed route leaves the card ``ready``,
++    # unclaimed, unspawned and free of execution budget.
++    route_hold = _session_route_admission(conn, task_id, assignee, result, dry_run=dry_run, board=board)
++    if route_hold is None:
++        return False
++
+     def _count_spawn(name: str) -> None:
+         # Later rows in this tick respect the per-profile cap; subsequent
+         # ticks re-query from the DB.
+@@ -2126,7 +2244,14 @@ def _dispatch_lane_task(
+     claim = _kb.claim_review_task if lane == "review" else _kb.claim_task  # reassigned since the gates: CAS loses (#147534)
+     claimed = claim(conn, task_id, ttl_seconds=ttl_seconds, expect_assignee=assignee)
+     if claimed is None:
++        # Dispatching-Spawn patch: the CAS lost the card after the route was
++        # reserved; give the reservation back before this tick ends.
++        _release_route_hold(route_hold)
+         return False
++    if isinstance(route_hold, _RouteHold):
++        # Dispatching-Spawn patch: the claim is bound onto the reservation so
++        # the owner verifies exactly this attempt at admission.
++        _bind_route_attempt(route_hold, claimed)
+     try:
+         resolved_branch_name = None
+         if claimed.workspace_kind == "worktree":
+@@ -2139,6 +2264,7 @@ def _dispatch_lane_task(
+             outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
+         ):
+             result.auto_blocked.append(claimed.id)
++        _release_route_attempt(route_hold, claimed)  # Dispatching-Spawn patch
+         return False
+     _kbw.set_workspace_path(conn, claimed.id, str(workspace))
+     if claimed.workspace_kind == "worktree":
+@@ -2175,6 +2301,7 @@ def _dispatch_lane_task(
+             infrastructure=infrastructure,
+         ):
+             result.auto_blocked.append(claimed.id)
++        _release_route_attempt(route_hold, claimed)  # Dispatching-Spawn patch
+         return False
+ 
+ 
+@@ -2201,6 +2328,14 @@ def _run_reclaim_phase(
+     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
+     result.timed_out = enforce_max_runtime(conn)
+     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
++    # Dispatching-Spawn patch: reservations whose attempt is no longer running
++    # (terminal run row, or a reserve that never reached a claim) are dead —
++    # releasing them frees the session for the next card.
++    try:
++        from hermes_cli.kanban_session_route import RouteReservations
++        result.session_routes_swept = RouteReservations().sweep_board(board, conn)
++    except Exception:
++        _kb._log.warning("kanban dispatcher: session-route sweep failed", exc_info=True)
+ 
+ 
+ def _tick_spawn_budget(
+diff --git a/tests/hermes_cli/test_kanban_dispatch_session_route.py b/tests/hermes_cli/test_kanban_dispatch_session_route.py
+new file mode 100644
+index 00000000000..bcc629746d3
+--- /dev/null
++++ b/tests/hermes_cli/test_kanban_dispatch_session_route.py
+@@ -0,0 +1,212 @@
++"""Kanban persistent-session routing (Dispatching-Spawn patch) — dispatch gate.
++
++Real-board integration of the admission gate: a ``Session:``-header card is
++reserved before the claim and spawned when the route is free, skipped (staying
++``ready``, unclaimed, unbilled) when the route is busy or the header is
++malformed, and its reservation is released on every path where the attempt
++fails before the worker runs. Cards without the header keep stock behaviour.
++"""
++from __future__ import annotations
++
++from pathlib import Path
++
++from hermes_cli import kanban_db as kb
++from hermes_cli import kanban_db_connect as kbc
++from hermes_cli import kanban_db_dispatch as kbd
++from hermes_cli.kanban_session_route import RouteReservations, route_key_for
++
++
++def _isolated_home(tmp_path, monkeypatch):
++    home = tmp_path / ".hermes"
++    home.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.setattr(Path, "home", lambda: tmp_path)
++    monkeypatch.setenv("HERMES_KANBAN_ROUTES_DB", str(tmp_path / "kanban-routes.db"))
++    kb.init_db()
++    return home
++
++
++def _profile_ok(monkeypatch, ok=True):
++    from hermes_cli import profiles
++    monkeypatch.setattr(profiles, "profile_exists", lambda name: ok)
++
++
++def _spawn_recorder(calls, *, pid=4242, fail=False):
++    def spawn(task, workspace, board=None):
++        calls.append((task.id, workspace))
++        if fail:
++            raise RuntimeError("spawn refused")
++        return pid
++    return spawn
++
++
++def _create_routed(conn, body, assignee="ruby"):
++    return kb.create_task(conn, title="demo", assignee=assignee, body=body)
++
++
++def test_headerless_card_keeps_stock_spawn(tmp_path, monkeypatch):
++    _isolated_home(tmp_path, monkeypatch)
++    _profile_ok(monkeypatch)
++    calls = []
++    with kbc.connect() as conn:
++        tid = _create_routed(conn, "ordinary task body")
++        res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
++        task = kb.get_task(conn, tid)
++        events = [e.kind for e in kb.list_events(conn, tid)]
++    assert res.spawned == [(tid, "ruby", calls[0][1])]
++    assert task.status == "running"
++    assert "skipped_session_route" not in events
++    assert RouteReservations().path.exists() is False  # no routed card: no routes db at all
++
++
++def test_routed_card_reserves_then_spawns(tmp_path, monkeypatch):
++    _isolated_home(tmp_path, monkeypatch)
++    _profile_ok(monkeypatch)
++    calls = []
++    with kbc.connect() as conn:
++        tid = _create_routed(conn, "Session: GW宣传设计\n\nmake the poster")
++        res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
++        task = kb.get_task(conn, tid)
++        holder = RouteReservations().find(profile="ruby", route_key=route_key_for("GW宣传设计"))
++    assert res.spawned and res.skipped_session_route == []
++    assert task.status == "running"
++    assert holder is not None and holder["task_id"] == tid
++    assert holder["run_id"] == task.current_run_id and holder["claim_lock"] == task.claim_lock
++    assert holder["session_id"] is None  # bound at owner admission, not at spawn
++
++
++def test_busy_route_card_stays_ready_unclaimed(tmp_path, monkeypatch):
++    _isolated_home(tmp_path, monkeypatch)
++    _profile_ok(monkeypatch)
++    calls = []
++    with kbc.connect() as conn:
++        first = _create_routed(conn, "Session: busy-route\n\nfirst")
++        second = _create_routed(conn, "Session: busy-route\n\nsecond")
++        res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
++        task = kb.get_task(conn, second)
++        events = [(e.kind, e.payload) for e in kb.list_events(conn, second)]
++    assert res.spawned and [t for t, _, _ in res.spawned] == [first]
++    assert res.skipped_session_route == [(second, "busy")]
++    assert task.status == "ready" and task.claim_lock is None
++    assert [k for k, _ in events].count("skipped_session_route") == 1
++    skip_payload = next(p for k, p in events if k == "skipped_session_route")
++    assert skip_payload["skip"] == "busy" and skip_payload["holder"]["task_id"] == first
++    assert [c[0] for c in calls] == [first]  # the second card never spawned
++
++
++def test_busy_skip_event_is_deduplicated_per_holder(tmp_path, monkeypatch):
++    _isolated_home(tmp_path, monkeypatch)
++    _profile_ok(monkeypatch)
++    calls = []
++    with kbc.connect() as conn:
++        first = _create_routed(conn, "Session: busy-route\n\nfirst")
++        card = _create_routed(conn, "Session: busy-route\n\ncard")
++        kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))  # first takes the route
++        for _ in range(3):
++            kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
++        kinds = [e.kind for e in kb.list_events(conn, card)]
++    assert kinds.count("skipped_session_route") == 1
++
++
++def test_malformed_header_card_stays_ready(tmp_path, monkeypatch):
++    _isolated_home(tmp_path, monkeypatch)
++    _profile_ok(monkeypatch)
++    calls = []
++    with kbc.connect() as conn:
++        tid = _create_routed(conn, "Session:   \n\nno name given")
++        res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
++        task = kb.get_task(conn, tid)
++        events = [(e.kind, e.payload) for e in kb.list_events(conn, tid)]
++    assert res.skipped_session_route == [(tid, "invalid_header")]
++    assert task.status == "ready" and task.claim_lock is None
++    assert calls == []
++    skip = next(p for k, p in events if k == "skipped_session_route")
++    assert skip["skip"] == "invalid_header" and skip["reason"] == "session_header_empty"
++
++
++def test_claim_lost_releases_reservation(tmp_path, monkeypatch):
++    _isolated_home(tmp_path, monkeypatch)
++    _profile_ok(monkeypatch)
++    calls = []
++    with kbc.connect() as conn:
++        tid = _create_routed(conn, "Session: cas-route\n\nwork")
++        real_claim = kb.claim_task
++        monkeypatch.setattr(kb, "claim_task", lambda *a, **k: None)
++        res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
++        monkeypatch.setattr(kb, "claim_task", real_claim)
++        task = kb.get_task(conn, tid)
++        holder = RouteReservations().find(profile="ruby", route_key=route_key_for("cas-route"))
++    assert res.spawned == [] and task.status == "ready" and calls == []
++    assert holder is None  # the CAS loss gave the reservation back
++
++
++def test_spawn_failure_releases_reservation(tmp_path, monkeypatch):
++    _isolated_home(tmp_path, monkeypatch)
++    _profile_ok(monkeypatch)
++    calls = []
++    with kbc.connect() as conn:
++        tid = _create_routed(conn, "Session: fail-route\n\nwork")
++        res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls, fail=True))
++        holder = RouteReservations().find(profile="ruby", route_key=route_key_for("fail-route"))
++    assert res.spawned == [] and res.skipped_session_route == []
++    assert holder is None
++
++
++def test_dry_run_reports_busy_but_writes_nothing(tmp_path, monkeypatch):
++    _isolated_home(tmp_path, monkeypatch)
++    _profile_ok(monkeypatch)
++    calls = []
++    with kbc.connect() as conn:
++        tid = _create_routed(conn, "Session: dry-route\n\nwork")
++        res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls), dry_run=True)
++        task = kb.get_task(conn, tid)
++        events = [e.kind for e in kb.list_events(conn, tid)]
++    assert res.spawned == [(tid, "ruby", "")]  # dry run consumes the slot
++    assert res.skipped_session_route == []
++    assert task.status == "ready" and calls == []
++    assert "skipped_session_route" not in events
++    assert RouteReservations().path.exists() is False
++
++
++def test_dry_run_reports_busy_route_without_reserving(tmp_path, monkeypatch):
++    _isolated_home(tmp_path, monkeypatch)
++    _profile_ok(monkeypatch)
++    calls = []
++    with kbc.connect() as conn:
++        tid = _create_routed(conn, "Session: dry-busy\n\nwork")
++        token, _ = RouteReservations().try_reserve(profile="ruby", route_key=route_key_for("dry-busy"),
++                                                    board=None, task_id="foreign-card")
++        res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls), dry_run=True)
++        task = kb.get_task(conn, tid)
++        RouteReservations().release(profile="ruby", route_key=route_key_for("dry-busy"), token=token)
++    assert res.skipped_session_route == [(tid, "busy")]
++    assert res.spawned == [] and task.status == "ready"
++
++
++def test_sweep_frees_dead_reservation_on_tick(tmp_path, monkeypatch):
++    _isolated_home(tmp_path, monkeypatch)
++    _profile_ok(monkeypatch)
++    calls = []
++    with kbc.connect() as conn:
++        dead = _create_routed(conn, "Session: dead-route\n\nwork")
++        kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
++        # the worker finished and the run closed while the reservation leaked
++        kb.complete_task(conn, dead, summary="done", expected_run_id=None, force=True)
++        assert RouteReservations().find(profile="ruby", route_key=route_key_for("dead-route")) is not None
++        res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
++        holder = RouteReservations().find(profile="ruby", route_key=route_key_for("dead-route"))
++    assert res.session_routes_swept == 1
++    assert holder is None
++
++
++def test_routed_and_headerless_cards_dispatch_together(tmp_path, monkeypatch):
++    _isolated_home(tmp_path, monkeypatch)
++    _profile_ok(monkeypatch)
++    calls = []
++    with kbc.connect() as conn:
++        routed = _create_routed(conn, "Session: mixed\n\nrouted")
++        plain = _create_routed(conn, "plain body")
++        res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
++        spawned_ids = {t for t, _, _ in res.spawned}
++    assert spawned_ids == {routed, plain}
++    assert res.skipped_session_route == []
+-- 
+2.54.0 (Apple Git-157)
+

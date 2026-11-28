@@ -1,0 +1,826 @@
+From df871a7da143404b1626bd21718ea984f2e923c1 Mon Sep 17 00:00:00 2001
+From: "Hermes (Annipu)" <hermes@annipu.local>
+Date: Sat, 28 Nov 2026 23:06:12 +0800
+Subject: [PATCH 1/3] =?UTF-8?q?feat(kanban):=20session-route=20core=20?=
+ =?UTF-8?q?=E2=80=94=20header=20parsing,=20reservations,=20freeze=20helper?=
+ =?UTF-8?q?s?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The Dispatching-Spawn patch's foundation: a card description may open with
+a 'Session: <name>' header; parsing is strict (case-sensitive, first line
+of the header block, conflicts and empty values are errors). One SQLite
+file shared by every board keys reservations by (assignee profile, route
+key) with BEGIN IMMEDIATE atomicity and holder-token CAS release, plus
+sweep for dead reservations. Board-side helpers freeze the resolved
+session and execution policy to a run (route_bound event + task_runs
+metadata) and release after the worker result.
+---
+ hermes_cli/kanban_session_route.py            | 414 ++++++++++++++++++
+ tests/hermes_cli/test_kanban_session_route.py | 372 ++++++++++++++++
+ 2 files changed, 786 insertions(+)
+ create mode 100644 hermes_cli/kanban_session_route.py
+ create mode 100644 tests/hermes_cli/test_kanban_session_route.py
+
+diff --git a/hermes_cli/kanban_session_route.py b/hermes_cli/kanban_session_route.py
+new file mode 100644
+index 00000000000..9c2e1d766c8
+--- /dev/null
++++ b/hermes_cli/kanban_session_route.py
+@@ -0,0 +1,414 @@
++"""Persistent-session routing for Kanban cards (Dispatching-Spawn patch).
++
++A card whose description opens with a ``Session: <name>`` header runs in that
++named durable session of its assignee's profile. The dispatcher reserves the
++route atomically before claiming the card — a busy session leaves the card
++``ready``, unclaimed, unspawned and free of execution budget; the owner
++re-checks the reservation on admission and freezes the resolved session plus
++the execution policy to the run; the attempt's completion releases the
++reservation under its holder identity, and the dispatcher's sweep drops
++reservations whose attempt is no longer running. Cards without the header keep
++the stock behaviour (a fresh worker session per attempt) unchanged.
++
++Reservation domain: one SQLite file shared by every board
++(``HERMES_KANBAN_ROUTES_DB`` pins it, default ``<HERMES_HOME>/kanban-routes.db``),
++keyed by (assignee profile, route key) so a name stays private to its profile
++while two cards on different boards cannot both take the same session.
++"""
++from __future__ import annotations
++
++from contextlib import closing, contextmanager
++from dataclasses import dataclass
++import json
++import logging
++import os
++from pathlib import Path
++import sqlite3
++import time
++import uuid
++from typing import Optional
++
++# ---- Session header --------------------------------------------------------
++
++_HEADER_PREFIX = 'Session:'
++# The header block is the description's leading run of non-blank lines; a
++# pathological body without any blank line is capped so parsing stays bounded.
++_MAX_HEADER_LINES = 64
++
++
++@dataclass(frozen=True)
++class SessionHeader:
++    """A card's routing header: ``name`` when well-formed, ``error`` when not."""
++
++    name: Optional[str]
++    error: Optional[str]
++
++    @property
++    def specified(self) -> bool:
++        return self.name is not None or self.error is not None
++
++
++def parse_session_header(body) -> SessionHeader:
++    """Parse the leading ``Session: <name>`` line of a card description.
++
++    Case-sensitive prefix, no leading whitespace, the first matching line wins.
++    The header block ends at the first blank line, so a ``Session:`` line inside
++    the body is ordinary text. Two ``Session:`` lines with different values, or
++    a value that is blank after trimming, are format errors the dispatcher
++    reports instead of silently routing (or not routing) the card.
++    """
++    if body is None:
++        return SessionHeader(None, None)
++    if not isinstance(body, str):
++        return SessionHeader(None, 'session_header_not_text')
++    first: Optional[str] = None
++    seen = 0
++    for raw in body.splitlines():
++        if not raw.strip():
++            break  # end of the header block
++        seen += 1
++        if not raw.startswith(_HEADER_PREFIX):
++            continue
++        value = raw[len(_HEADER_PREFIX):].strip()
++        if not value:
++            return SessionHeader(None, 'session_header_empty')
++        if first is None:
++            first = value
++        elif value != first:
++            return SessionHeader(None, 'session_header_conflict')
++        if seen >= _MAX_HEADER_LINES:
++            break
++    return SessionHeader(first, None)
++
++
++def route_key_for(name: str) -> str:
++    """The reservation key of a name-routed card (an ``id:`` form may join later)."""
++    return 'name:' + name
++
++
++# ---- Reservation domain ----------------------------------------------------
++
++_UNBOUND_RESERVE_TTL_SECONDS = 300.0
++# The board db uses up to 120 s busy waits; the routes db is far less contended
++# but shares processes with it, so keep a comparable budget.
++_BUSY_TIMEOUT_SECONDS = 30.0
++
++_ROUTE_SCHEMA = """
++CREATE TABLE IF NOT EXISTS route_reservations (
++    profile    TEXT NOT NULL,
++    route_key  TEXT NOT NULL,
++    session_id TEXT,
++    board      TEXT,
++    task_id    TEXT NOT NULL,
++    run_id     INTEGER,
++    claim_lock TEXT,
++    token      TEXT NOT NULL,
++    created_at REAL NOT NULL,
++    updated_at REAL NOT NULL,
++    PRIMARY KEY (profile, route_key)
++)
++"""
++
++
++def routes_db_path() -> Path:
++    """``HERMES_KANBAN_ROUTES_DB`` pins it; default ``<HERMES_HOME>/kanban-routes.db``."""
++    pin = os.environ.get('HERMES_KANBAN_ROUTES_DB', '').strip()
++    if pin:
++        return Path(pin)
++    from hermes_constants import get_hermes_home
++    return Path(get_hermes_home()) / 'kanban-routes.db'
++
++
++@contextmanager
++def _immediate(conn: sqlite3.Connection):
++    """One atomic reservation write: ``BEGIN IMMEDIATE`` serialises contenders."""
++    conn.execute('BEGIN IMMEDIATE')
++    try:
++        yield
++    except BaseException:
++        conn.rollback()
++        raise
++    else:
++        conn.commit()
++
++
++def _row_dict(row) -> dict:
++    return {key: row[key] for key in row.keys()} if row is not None else {}
++
++
++class RouteReservations:
++    """The cross-board session-route mutex, one row per held route.
++
++    Every write is a single ``BEGIN IMMEDIATE`` transaction on the shared file,
++    so "check free + take" cannot race between two dispatchers (or boards); the
++    holder token makes release compare-and-swap so a late callback can never
++    clear a newer holder's row.
++    """
++
++    def __init__(self, path=None):
++        self.path = Path(path) if path is not None else routes_db_path()
++
++    def _connect(self) -> sqlite3.Connection:
++        self.path.parent.mkdir(parents=True, exist_ok=True)
++        conn = sqlite3.connect(self.path, timeout=_BUSY_TIMEOUT_SECONDS)
++        conn.row_factory = sqlite3.Row
++        conn.execute(f'PRAGMA busy_timeout={int(_BUSY_TIMEOUT_SECONDS * 1000)}')
++        try:
++            conn.execute('PRAGMA journal_mode=WAL')
++        except sqlite3.Error:
++            pass  # a concurrent first creator already switched it
++        conn.execute(_ROUTE_SCHEMA)
++        conn.commit()
++        return conn
++
++    # -- dispatcher side --
++
++    def try_reserve(self, profile: str, route_key: str, *, board, task_id: str) -> tuple[Optional[str], Optional[dict]]:
++        """Atomically take the route, or report its current holder.
++
++        Returns ``(token, None)`` on success and ``(None, holder)`` when the
++        route is busy — the caller reports the holder, never guesses.
++        """
++        with closing(self._connect()) as conn, _immediate(conn):
++            row = conn.execute('SELECT * FROM route_reservations WHERE profile=? AND route_key=?',
++                               (profile, route_key)).fetchone()
++            if row is not None:
++                return None, _row_dict(row)
++            token = uuid.uuid4().hex
++            now = time.time()
++            conn.execute('INSERT INTO route_reservations (profile, route_key, session_id, board, task_id, '
++                         'run_id, claim_lock, token, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
++                         (profile, route_key, None, board, task_id, None, None, token, now, now))
++        return token, None
++
++    def bind_attempt(self, profile: str, route_key: str, *, task_id: str, run_id: int,
++                     claim_lock: str, token: Optional[str]) -> bool:
++        """Record the claimed attempt on a reservation this dispatcher holds."""
++        with closing(self._connect()) as conn, _immediate(conn):
++            cur = conn.execute('UPDATE route_reservations SET run_id=?, claim_lock=?, updated_at=? '
++                               'WHERE profile=? AND route_key=? AND task_id=? AND token IS ?',
++                               (run_id, claim_lock, time.time(), profile, route_key, task_id, token))
++            return cur.rowcount == 1
++
++    # -- owner (admission) side --
++
++    def verify_attempt(self, profile: str, route_key: str, *, task_id: str, run_id: int,
++                       claim_lock: str) -> bool:
++        """The reservation is held for exactly this attempt (fail-closed re-check)."""
++        with closing(self._connect()) as conn:
++            row = conn.execute('SELECT task_id, run_id, claim_lock FROM route_reservations '
++                               'WHERE profile=? AND route_key=?', (profile, route_key)).fetchone()
++        return (row is not None and row['task_id'] == task_id and row['run_id'] == run_id
++                and row['claim_lock'] == claim_lock)
++
++    def bind_session(self, profile: str, route_key: str, session_id: str, *, task_id: str,
++                     run_id: int, claim_lock: str) -> bool:
++        """Bind the resolved session id onto this attempt's reservation.
++
++        The bound id is the normalised identity: a later card whose (different)
++        name resolves to the same session is caught by :meth:`find_by_session`
++        instead of slipping past the per-name key.
++        """
++        with closing(self._connect()) as conn, _immediate(conn):
++            cur = conn.execute('UPDATE route_reservations SET session_id=?, updated_at=? '
++                               'WHERE profile=? AND route_key=? AND task_id=? AND run_id=? AND claim_lock=?',
++                               (session_id, time.time(), profile, route_key, task_id, run_id, claim_lock))
++            return cur.rowcount == 1
++
++    # -- queries --
++
++    def find(self, profile: str, route_key: str) -> Optional[dict]:
++        if not self.path.exists():
++            return None
++        with closing(self._connect()) as conn:
++            row = conn.execute('SELECT * FROM route_reservations WHERE profile=? AND route_key=?',
++                               (profile, route_key)).fetchone()
++        return _row_dict(row) if row is not None else None
++
++    def find_by_session(self, profile: str, session_id: str) -> list:
++        if not self.path.exists() or not session_id:
++            return []
++        with closing(self._connect()) as conn:
++            rows = conn.execute('SELECT * FROM route_reservations WHERE profile=? AND session_id=?',
++                                (profile, session_id)).fetchall()
++        return [_row_dict(row) for row in rows]
++
++    # -- release --
++
++    def release(self, profile: str, route_key: str, *, token: Optional[str] = None) -> bool:
++        """CAS release: only the holder (by token) clears the row."""
++        if not self.path.exists():
++            return False
++        with closing(self._connect()) as conn, _immediate(conn):
++            if token is None:
++                cur = conn.execute('DELETE FROM route_reservations WHERE profile=? AND route_key=?',
++                                   (profile, route_key))
++            else:
++                cur = conn.execute('DELETE FROM route_reservations WHERE profile=? AND route_key=? AND token=?',
++                                   (profile, route_key, token))
++            return cur.rowcount == 1
++
++    def release_attempt(self, profile: str, route_key: str, *, task_id: str, run_id: int,
++                        claim_lock: Optional[str] = None) -> int:
++        """Release by attempt identity: rows this exact attempt holds, nothing older."""
++        if not self.path.exists():
++            return 0
++        with closing(self._connect()) as conn, _immediate(conn):
++            if claim_lock is None:
++                cur = conn.execute('DELETE FROM route_reservations WHERE profile=? AND route_key=? '
++                                   'AND task_id=? AND run_id=?', (profile, route_key, task_id, run_id))
++            else:
++                cur = conn.execute('DELETE FROM route_reservations WHERE profile=? AND route_key=? '
++                                   'AND task_id=? AND run_id=? AND claim_lock=?',
++                                   (profile, route_key, task_id, run_id, claim_lock))
++            return cur.rowcount
++
++    def sweep_board(self, board, board_conn: sqlite3.Connection) -> int:
++        """Drop this board's reservations whose attempt is no longer running.
++
++        A reservation whose run row is gone or terminal is dead — its claim was
++        released or its worker booked a terminal result, so the session is free.
++        A reserve that never reached a claim (dispatcher died mid-tick) is
++        dropped after ``_UNBOUND_RESERVE_TTL_SECONDS``.
++        """
++        if not self.path.exists():
++            return 0
++        now = time.time()
++        removed = 0
++        with closing(self._connect()) as conn, _immediate(conn):
++            rows = conn.execute('SELECT profile, route_key, task_id, run_id, created_at '
++                                'FROM route_reservations WHERE board IS ?', (board,)).fetchall()
++            for row in rows:
++                if row['run_id'] is None:
++                    dead = now - row['created_at'] > _UNBOUND_RESERVE_TTL_SECONDS
++                else:
++                    run = board_conn.execute('SELECT status FROM task_runs WHERE id=?',
++                                             (row['run_id'],)).fetchone()
++                    dead = run is None or run[0] != 'running'
++                if dead:
++                    conn.execute('DELETE FROM route_reservations WHERE profile=? AND route_key=?',
++                                 (row['profile'], row['route_key']))
++                    removed += 1
++        return removed
++
++
++# ---- Board-side route freeze (owner admission / worker release) ------------
++
++_ROUTE_BOUND_EVENT = 'route_bound'
++
++
++def board_read_conn(path) -> sqlite3.Connection:
++    conn = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)
++    conn.row_factory = sqlite3.Row
++    return conn
++
++
++def card_route_header(board_path, task_id: str) -> SessionHeader:
++    """The card's Session: header, read from the board (never writes)."""
++    from hermes_cli import kanban_db as kb
++    with closing(board_read_conn(board_path)) as conn:
++        task = kb.get_task(conn, task_id)
++    return parse_session_header(task.body if task is not None else None)
++
++
++def load_frozen_route(board_conn: sqlite3.Connection, task_id: str, run_id: int) -> Optional[dict]:
++    """The newest ``route_bound`` payload of this attempt, or None."""
++    row = board_conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind=? "
++                             'ORDER BY id DESC LIMIT 1', (task_id, run_id, _ROUTE_BOUND_EVENT)).fetchone()
++    if row is None:
++        return None
++    try:
++        frozen = json.loads(row[0])
++        return frozen if isinstance(frozen, dict) else None
++    except (TypeError, ValueError):
++        return None
++
++
++def write_frozen_route(board_conn: sqlite3.Connection, task_id: str, run_id: int, route: dict) -> None:
++    """Freeze this attempt's session binding and execution policy.
++
++    The event stream keeps the freeze immutable and retry-visible;
++    ``task_runs.metadata['session_route']`` carries the route (without the
++    policy) for tools and the dashboard. Call inside the caller's write
++    transaction on the board.
++    """
++    from hermes_cli import kanban_db as kb
++    kb._append_event(board_conn, task_id, _ROUTE_BOUND_EVENT, route, run_id=run_id)
++    row = board_conn.execute('SELECT metadata FROM task_runs WHERE id=?', (run_id,)).fetchone()
++    metadata: dict = {}
++    if row is not None and row[0]:
++        try:
++            loaded = json.loads(row[0])
++            if isinstance(loaded, dict):
++                metadata = loaded
++        except (TypeError, ValueError):
++            metadata = {}
++    metadata['session_route'] = {k: v for k, v in route.items() if k != 'policy'}
++    board_conn.execute('UPDATE task_runs SET metadata=? WHERE id=?',
++                       (json.dumps(metadata, sort_keys=True), run_id))
++
++
++def frozen_execution_policy(card: dict) -> dict:
++    """The kanban execution policy frozen to a routed run, by admission card.
++
++    ``card`` is the ``kanban_card_v1`` marker of the admission
++    (``{'board', 'task_id', 'run_id', 'db'}``); the board db path travels with
++    the marker because a fenced worker's pinned ``HERMES_KANBAN_DB`` is not
++    visible to the owner. Raises when the freeze is unreadable — the caller
++    fails the turn closed rather than running the card without kanban tools.
++    """
++    db = card.get('db')
++    if not db or not card.get('task_id') or card.get('run_id') is None:
++        raise ValueError('kanban_card_incomplete')
++    with closing(board_read_conn(db)) as conn:
++        frozen = load_frozen_route(conn, card['task_id'], int(card['run_id']))
++    if not frozen or 'policy' not in frozen:
++        raise ValueError('session_route_policy_missing')
++    return frozen['policy']
++
++
++def release_route_after_result(board_conn: sqlite3.Connection, context: dict) -> None:
++    """Best-effort release of the routed reservation once the attempt's turns ended.
++
++    The worker's own completion path: the turn stream is done (``_TURNS_DONE``
++    is set before this runs) and the session's submit queue serialises any
++    successor, so releasing here is safe; a failure to release never fails the
++    worker's honest exit — the dispatcher sweep is the backstop.
++    """
++    try:
++        frozen = load_frozen_route(board_conn, context['task_id'], int(context['run_id']))
++        if not frozen:
++            return
++        profile, route_key = frozen.get('profile'), frozen.get('route_key')
++        if not profile or not route_key:
++            return
++        RouteReservations(frozen.get('route_db') or None).release_attempt(
++            profile=profile, route_key=route_key,
++            task_id=context['task_id'], run_id=int(context['run_id']),
++            claim_lock=context.get('claim_lock'))
++    except Exception:
++        logging.getLogger(__name__).exception('kanban session-route release failed')
++
++
++def routed_kanban_policy(row):
++    """The kanban execution policy frozen to the run of a routed card's admission.
++
++    ``row`` is the admission row dict; an admission that carries the
++    dispatcher's card marker (``kanban_card_v1``) but whose session holds no
++    kanban policy is a routed attempt whose freeze is unreadable — refuse the
++    turn rather than running the card as an ordinary chat without kanban tools
++    (fail-closed, Dispatching-Spawn patch). An ordinary turn (no marker)
++    returns None: no injection, no refusal. Kept here, not in
++    ``gateway.session_managed_worker``, so the admission layer can use it
++    without that module's worker-process import chain.
++    """
++    card = (row.get('payload') or {}).get('kanban_card_v1') if isinstance(row, dict) else None
++    if not card:
++        return None  # an ordinary turn: no injection, no refusal
++    try:
++        data = frozen_execution_policy(card)
++    except Exception as exc:
++        from persistence.core.errors import AuthorityRefusal
++        raise AuthorityRefusal('session_route_policy_unavailable') from exc
++    from gateway.session_policy import restore_policy
++    return restore_policy(data)
+diff --git a/tests/hermes_cli/test_kanban_session_route.py b/tests/hermes_cli/test_kanban_session_route.py
+new file mode 100644
+index 00000000000..1c21fa20b5b
+--- /dev/null
++++ b/tests/hermes_cli/test_kanban_session_route.py
+@@ -0,0 +1,372 @@
++"""Kanban persistent-session routing (Dispatching-Spawn patch) — unit layer.
++
++Header parsing rules, the cross-board reservation domain's atomicity and CAS
++release, and the board-side freeze helpers. The dispatcher admission gate and
++the owner admission path are covered by test_kanban_dispatch_session_route.py.
++"""
++from __future__ import annotations
++
++import json
++from pathlib import Path
++
++import pytest
++
++from hermes_cli import kanban_db as kb
++from hermes_cli import kanban_db_connect as kbc
++from hermes_cli.kanban_session_route import (
++    RouteReservations,
++    SessionHeader,
++    card_route_header,
++    frozen_execution_policy,
++    load_frozen_route,
++    parse_session_header,
++    release_route_after_result,
++    route_key_for,
++    routes_db_path,
++    write_frozen_route,
++)
++
++
++# ---- Session header --------------------------------------------------------
++
++
++def test_no_header_is_not_specified():
++    assert parse_session_header(None).specified is False
++    assert parse_session_header("").specified is False
++    assert parse_session_header("just a task body\nmore").specified is False
++
++
++def test_plain_header_names_the_route():
++    assert parse_session_header("Session: GW宣传设计\n\nbody") == SessionHeader("GW宣传设计", None)
++
++
++def test_header_without_blank_line_still_parses():
++    assert parse_session_header("Session: alpha\nsecond line of the header block").name == "alpha"
++
++
++def test_header_line_after_blank_line_is_ordinary_text():
++    assert parse_session_header("title\n\nSession: late").specified is False
++
++
++def test_empty_header_value_is_an_error():
++    assert parse_session_header("Session:   \nbody").error == "session_header_empty"
++    assert parse_session_header("Session:\nbody").error == "session_header_empty"
++
++
++def test_conflicting_headers_are_an_error():
++    assert parse_session_header("Session: a\nSession: b").error == "session_header_conflict"
++
++
++def test_consistent_duplicate_headers_take_the_first():
++    assert parse_session_header("Session: a\nSession: a").name == "a"
++
++
++def test_leading_whitespace_is_not_a_header():
++    assert parse_session_header("  Session: a\nbody").specified is False
++
++
++def test_prefix_is_case_sensitive():
++    assert parse_session_header("session: a").specified is False
++
++
++def test_value_is_trimmed_and_case_preserved():
++    assert parse_session_header("Session:  Mixed Case  \n").name == "Mixed Case"
++
++
++def test_non_text_body_is_reported_not_guessed():
++    assert parse_session_header(12345).error == "session_header_not_text"
++
++
++def test_route_key_is_prefixed_name_identity():
++    assert route_key_for("A") == "name:A"
++
++
++# ---- Reservation domain ----------------------------------------------------
++
++
++@pytest.fixture
++def routes_pin(tmp_path, monkeypatch):
++    pin = tmp_path / "kanban-routes.db"
++    monkeypatch.setenv("HERMES_KANBAN_ROUTES_DB", str(pin))
++    return pin
++
++
++def test_routes_db_path_env_pin_wins(routes_pin):
++    assert routes_db_path() == routes_pin
++
++
++def test_reserve_then_occupy(routes_pin):
++    r = RouteReservations()
++    token, holder = r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id="t1")
++    assert token is not None and holder is None
++    again, holder = r.try_reserve(profile="ruby", route_key="name:A", board="b2", task_id="t2")
++    assert again is None and holder is not None
++    assert holder["task_id"] == "t1"
++
++
++def test_profiles_do_not_share_names(routes_pin):
++    r = RouteReservations()
++    t1, _ = r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id="t1")
++    t2, _ = r.try_reserve(profile="rachael", route_key="name:A", board=None, task_id="t2")
++    assert t1 is not None and t2 is not None
++
++
++def test_release_is_token_cas(routes_pin):
++    r = RouteReservations()
++    token, _ = r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id="t1")
++    assert r.release(profile="ruby", route_key="name:A", token="wrong-token") is False
++    assert r.find(profile="ruby", route_key="name:A") is not None
++    assert r.release(profile="ruby", route_key="name:A", token=token) is True
++    assert r.find(profile="ruby", route_key="name:A") is None
++
++
++def test_bind_attempt_then_release_by_attempt(routes_pin):
++    r = RouteReservations()
++    token, _ = r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id="t1")
++    assert r.bind_attempt(profile="ruby", route_key="name:A", task_id="t1", run_id=7,
++                          claim_lock="lock-1", token=token) is True
++    assert r.verify_attempt(profile="ruby", route_key="name:A", task_id="t1", run_id=7,
++                            claim_lock="lock-1") is True
++    assert r.verify_attempt(profile="ruby", route_key="name:A", task_id="t1", run_id=8,
++                            claim_lock="lock-1") is False
++    assert r.verify_attempt(profile="ruby", route_key="name:A", task_id="t2", run_id=7,
++                            claim_lock="lock-1") is False
++    assert r.release_attempt(profile="ruby", route_key="name:A", task_id="t1", run_id=7,
++                              claim_lock="lock-1") == 1
++    assert r.find(profile="ruby", route_key="name:A") is None
++
++
++def test_release_attempt_of_other_attempt_does_not_clear(routes_pin):
++    r = RouteReservations()
++    token, _ = r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id="t1")
++    r.bind_attempt(profile="ruby", route_key="name:A", task_id="t1", run_id=7,
++                   claim_lock="lock-1", token=token)
++    assert r.release_attempt(profile="ruby", route_key="name:A", task_id="t1", run_id=8) == 0
++    assert r.find(profile="ruby", route_key="name:A") is not None
++
++
++def test_bind_session_normalises_identity(routes_pin):
++    r = RouteReservations()
++    token, _ = r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id="t1")
++    r.bind_attempt(profile="ruby", route_key="name:A", task_id="t1", run_id=7,
++                   claim_lock="lock-1", token=token)
++    assert r.bind_session(profile="ruby", route_key="name:A", session_id="s-1",
++                          task_id="t1", run_id=7, claim_lock="lock-1") is True
++    clash = r.find_by_session(profile="ruby", session_id="s-1")
++    assert [row["task_id"] for row in clash] == ["t1"]
++    assert r.find_by_session(profile="ruby", session_id="s-2") == []
++
++
++def test_bind_session_of_other_attempt_fails(routes_pin):
++    r = RouteReservations()
++    token, _ = r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id="t1")
++    r.bind_attempt(profile="ruby", route_key="name:A", task_id="t1", run_id=7,
++                   claim_lock="lock-1", token=token)
++    assert r.bind_session(profile="ruby", route_key="name:A", session_id="s-1",
++                          task_id="t9", run_id=9, claim_lock="lock-9") is False
++
++
++def test_sweep_drops_terminal_runs_and_keeps_running(routes_pin, tmp_path, monkeypatch):
++    home = tmp_path / ".hermes"
++    home.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.setattr(Path, "home", lambda: tmp_path)
++    kb.init_db()
++    r = RouteReservations()
++    with kbc.connect() as conn:
++        # one task whose run stays running, one whose run is already closed
++        t_live = kb.create_task(conn, title="live", assignee="ruby")
++        t_dead = kb.create_task(conn, title="dead", assignee="ruby")
++        live = kb.claim_task(conn, t_live)
++        dead = kb.claim_task(conn, t_dead)
++        kb.complete_task(conn, t_dead, summary="done", expected_run_id=dead.current_run_id)
++        for task, run in ((t_live, live.current_run_id), (t_dead, dead.current_run_id)):
++            token, _ = r.try_reserve(profile="ruby", route_key=f"name:{task}", board=None, task_id=task)
++            r.bind_attempt(profile="ruby", route_key=f"name:{task}", task_id=task, run_id=run,
++                           claim_lock="lock", token=token)
++        removed = r.sweep_board(None, conn)
++    assert removed == 1
++    assert r.find(profile="ruby", route_key=f"name:{t_live}") is not None
++    assert r.find(profile="ruby", route_key=f"name:{t_dead}") is None
++
++
++def test_sweep_drops_unbound_stale_reserve(routes_pin, tmp_path, monkeypatch):
++    home = tmp_path / ".hermes"
++    home.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.setattr(Path, "home", lambda: tmp_path)
++    kb.init_db()
++    r = RouteReservations()
++    r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id="t1")
++    # age it past the unbound TTL
++    import sqlite3 as _s
++    with _s.connect(routes_pin) as conn:
++        conn.execute("UPDATE route_reservations SET created_at = created_at - 3600 WHERE profile='ruby'")
++    with kbc.connect() as conn:
++        removed = r.sweep_board(None, conn)
++    assert removed == 1
++    assert r.find(profile="ruby", route_key="name:A") is None
++
++
++def test_sweep_without_file_writes_nothing(routes_pin):
++    r = RouteReservations()
++    with kbc.connect() as conn:
++        assert r.sweep_board(None, conn) == 0
++    assert routes_pin.exists() is False
++
++
++def test_concurrent_reserves_exactly_one_wins(routes_pin):
++    from concurrent.futures import ThreadPoolExecutor
++    r = RouteReservations()
++    def attempt(i):
++        return r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id=f"t{i}")
++    with ThreadPoolExecutor(max_workers=8) as ex:
++        outcomes = list(ex.map(attempt, range(16)))
++    tokens = [token for token, _ in outcomes if token is not None]
++    assert len(tokens) == 1
++    assert all(holder is not None for token, holder in outcomes if token is None)
++
++
++# ---- Board-side freeze helpers ---------------------------------------------
++
++
++@pytest.fixture
++def board(tmp_path, monkeypatch, routes_pin):
++    home = tmp_path / ".hermes"
++    home.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.setattr(Path, "home", lambda: tmp_path)
++    kb.init_db()
++    return home
++
++
++def _claimed_routed_card(conn, body="Session: A\n\nwork"):
++    tid = kb.create_task(conn, title="demo", assignee="ruby", body=body)
++    claimed = kb.claim_task(conn, tid)
++    assert claimed is not None
++    return tid, claimed
++
++
++def test_card_route_header_reads_the_board(board):
++    with kbc.connect() as conn:
++        tid, _ = _claimed_routed_card(conn, body="Session: 設計\n\nwork")
++        db = str(kb.kanban_db_path())
++    assert card_route_header(db, tid).name == "設計"
++    assert card_route_header(db, "missing-task").specified is False
++
++
++def test_frozen_route_roundtrip_and_metadata(board):
++    with kbc.connect() as conn:
++        tid, claimed = _claimed_routed_card(conn)
++        run_id = claimed.current_run_id
++        route = {"name": "A", "route_key": "name:A", "session_id": "s-1", "route_db": str(routes_pin),
++                 "profile": "ruby", "task_id": tid, "run_id": run_id, "claim_lock": claimed.claim_lock,
++                 "policy": {"cwd": "/tmp", "source": "kanban"}}
++        with kb.write_txn(conn):
++            write_frozen_route(conn, tid, run_id, route)
++        frozen = load_frozen_route(conn, tid, run_id)
++        assert frozen["session_id"] == "s-1" and frozen["policy"] == route["policy"]
++        row = conn.execute("SELECT metadata FROM task_runs WHERE id=?", (run_id,)).fetchone()
++        metadata = json.loads(row[0])
++        assert metadata["session_route"]["session_id"] == "s-1"
++        assert "policy" not in metadata["session_route"]
++
++
++def test_load_frozen_route_missing_attempt_is_none(board):
++    with kbc.connect() as conn:
++        tid, claimed = _claimed_routed_card(conn)
++        assert load_frozen_route(conn, tid, claimed.current_run_id) is None
++        assert load_frozen_route(conn, tid, 999999) is None
++
++
++def test_frozen_execution_policy_by_card(board):
++    with kbc.connect() as conn:
++        tid, claimed = _claimed_routed_card(conn)
++        run_id = claimed.current_run_id
++        route = {"name": "A", "route_key": "name:A", "policy": {"source": "kanban", "cwd": "/tmp"}}
++        with kb.write_txn(conn):
++            write_frozen_route(conn, tid, run_id, route)
++        db = str(kb.kanban_db_path())
++    policy = frozen_execution_policy({"db": db, "task_id": tid, "run_id": run_id, "board": "default"})
++    assert policy == {"source": "kanban", "cwd": "/tmp"}
++    with pytest.raises(ValueError):
++        frozen_execution_policy({"db": db, "task_id": tid, "run_id": 999999})
++    with pytest.raises(ValueError):
++        frozen_execution_policy({"task_id": tid, "run_id": run_id})
++
++
++def test_release_route_after_result_clears_the_reservation(board, routes_pin):
++    with kbc.connect() as conn:
++        tid, claimed = _claimed_routed_card(conn)
++        run_id = claimed.current_run_id
++        r = RouteReservations()
++        token, _ = r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id=tid)
++        r.bind_attempt(profile="ruby", route_key="name:A", task_id=tid, run_id=run_id,
++                       claim_lock=claimed.claim_lock, token=token)
++        r.bind_session(profile="ruby", route_key="name:A", session_id="s-1",
++                       task_id=tid, run_id=run_id, claim_lock=claimed.claim_lock)
++        route = {"name": "A", "route_key": "name:A", "route_db": str(routes_pin), "profile": "ruby",
++                 "task_id": tid, "run_id": run_id, "claim_lock": claimed.claim_lock, "session_id": "s-1"}
++        with kb.write_txn(conn):
++            write_frozen_route(conn, tid, run_id, route)
++        context = {"db": str(kb.kanban_db_path()), "task_id": tid, "run_id": run_id,
++                   "claim_lock": claimed.claim_lock}
++        release_route_after_result(conn, context)
++        assert r.find(profile="ruby", route_key="name:A") is None
++
++
++def test_release_route_after_result_is_best_effort(board):
++    with kbc.connect() as conn:
++        tid, claimed = _claimed_routed_card(conn)
++        context = {"db": str(kb.kanban_db_path()), "task_id": tid, "run_id": claimed.current_run_id,
++                   "claim_lock": claimed.claim_lock}
++        # no frozen route, no reservation: must not raise
++        release_route_after_result(conn, context)
++
++
++# ---- Execution-policy injection (§6.3: freeze roundtrip + fail-closed) -----
++
++
++def _build_real_policy(cwd):
++    """A real policy through build_policy so the freeze roundtrip is honest."""
++    from gateway.session_policy import build_policy
++    from dataclasses import asdict
++    policy = build_policy({'source': 'cli', 'cwd': str(cwd)}, {}, private_secrets={})
++    return asdict(policy)
++
++
++def test_routed_kanban_policy_injects_frozen_policy(board, tmp_path):
++    from hermes_cli.kanban_session_route import routed_kanban_policy
++    from gateway.session_policy import restore_policy
++    with kbc.connect() as conn:
++        tid, claimed = _claimed_routed_card(conn)
++        run_id = claimed.current_run_id
++        policy_dict = _build_real_policy(tmp_path)
++        policy_dict = dict(policy_dict, source='kanban', platform='cli', kanban_json='{"task_id": "%s"}' % tid)
++        route = {"name": "A", "route_key": "name:A", "policy": policy_dict}
++        with kb.write_txn(conn):
++            write_frozen_route(conn, tid, run_id, route)
++        db = str(kb.kanban_db_path())
++    row = {'payload': {'kanban_card_v1': {'board': 'default', 'task_id': tid, 'run_id': run_id, 'db': db}}}
++    injected = routed_kanban_policy(row)
++    assert injected is not None and injected.source == 'kanban'
++    restored = restore_policy(policy_dict)
++    assert injected.kanban_json == restored.kanban_json  # the JSON roundtrip survives
++
++
++def test_routed_kanban_policy_fail_closed_on_missing_freeze(board):
++    from hermes_cli.kanban_session_route import routed_kanban_policy
++    from persistence.core.errors import AuthorityRefusal
++    with kbc.connect() as conn:
++        tid, claimed = _claimed_routed_card(conn)
++        db = str(kb.kanban_db_path())
++    row = {'payload': {'kanban_card_v1': {'board': 'default', 'task_id': tid,
++                                          'run_id': claimed.current_run_id, 'db': db}}}
++    with pytest.raises(AuthorityRefusal):
++        routed_kanban_policy(row)
++
++
++def test_routed_kanban_policy_ordinary_turn_returns_none():
++    from hermes_cli.kanban_session_route import routed_kanban_policy
++    assert routed_kanban_policy({'payload': {'text': 'hello'}}) is None
++    assert routed_kanban_policy(None) is None
+-- 
+2.54.0 (Apple Git-157)
+

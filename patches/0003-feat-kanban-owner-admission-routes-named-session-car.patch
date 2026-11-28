@@ -1,0 +1,280 @@
+From c8e7048cbca4c6febfd1fe07cd60be7db66b29a3 Mon Sep 17 00:00:00 2001
+From: "Hermes (Annipu)" <hermes@annipu.local>
+Date: Sat, 28 Nov 2026 23:06:12 +0800
+Subject: [PATCH 3/3] feat(kanban): owner admission routes named-session cards
+ into the durable session
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+run_task branches on the card's Session: header: the owner re-checks the
+dispatcher's reservation for exactly this attempt (fail-closed), resolves
+the named session of the assignee's profile — reuse when the title is
+unique (compression lineage counts as one), create visible+titled when
+missing, refuse on ambiguity — and freezes the binding plus the kanban
+execution policy to the run; retries of the same attempt restore the
+frozen session and policy (vanished frozen session stops the attempt).
+The execution policy travels per admission (kanban_card_v1 carries the
+board db), injected by managed_policy so the durable session's own policy
+never changes: history is shared, control is bound per attempt. The
+worker's result path releases the reservation.
+---
+ gateway/session_ingress.py        |   2 +-
+ gateway/session_kanban.py         | 176 +++++++++++++++++++++++++++---
+ gateway/session_managed_worker.py |  17 ++-
+ 3 files changed, 179 insertions(+), 16 deletions(-)
+
+diff --git a/gateway/session_ingress.py b/gateway/session_ingress.py
+index 35c2534c532..3c1e2d64092 100644
+--- a/gateway/session_ingress.py
++++ b/gateway/session_ingress.py
+@@ -309,7 +309,7 @@ async def execute_admission(authority, ref, row):
+         return await execute(authority, ref, row, policy)
+     local_policy = policy
+     from gateway.session_managed_worker import managed_policy, admit_managed
+-    policy = managed_policy(authority, ref)
++    policy = managed_policy(authority, ref, row)  # Dispatching-Spawn patch: the admission row carries the card marker
+     if policy is not None:
+         return await admit_managed(authority, ref, row, policy)
+     live = authority.sessions[ref.session_id]
+diff --git a/gateway/session_kanban.py b/gateway/session_kanban.py
+index b03e7c594be..bc42b69a201 100644
+--- a/gateway/session_kanban.py
++++ b/gateway/session_kanban.py
+@@ -82,6 +82,137 @@ def kanban_launch_policy(task, cwd, config, private=None):
+     return policy
+ 
+ 
++# ── Dispatching-Spawn patch: persistent-session routing (owner admission) ──
++
++# Marks a routed card's admission so the original `saved`-driven receipt lookup
++# below applies unchanged: routed retries read the committed admission the same
++# way the native resume branch reads the session's creation receipt.
++_ROUTED_SESSION = object()
++
++
++def _routed_card_target(params):
++    """The card's ``Session:`` header (None when the card has none)."""
++    from pathlib import Path
++    from hermes_cli import kanban_db as kb
++    from hermes_cli.kanban_session_route import card_route_header
++    if (not isinstance(params, dict) or not params.get('board')
++            or not params.get('task_id') or not isinstance(params.get('run_id'), int)):
++        return None  # malformed params: the stock admission path refuses them by name
++    try:
++        board = kb._require_slug(params['board'])
++        path = Path(params['db']).resolve(strict=True) if 'db' in params else kb.kanban_db_path(board=board).resolve()
++    except (ValueError, OSError) as exc:
++        raise AuthorityRefusal('invalid_kanban_claim') from exc
++    return card_route_header(path, params['task_id'])
++
++
++def _routed_task_session(connection, params, route, store):
++    """Resolve the durable session a routed attempt runs in, frozen to the run.
++
++    Fail-closed: the dispatcher's reservation must match exactly this attempt
++    unless the attempt was already admitted (its owner marker — the worker may
++    have finished and released the route before a redial); a frozen session that
++    has vanished stops the attempt instead of migrating it (a replay would
++    repeat a turn whose side effects already happened). The execution policy is
++    frozen per run, never written into the session: human turns keep the
++    session's own policy untouched.
++    """
++    from contextlib import closing
++    from dataclasses import asdict
++    from pathlib import Path
++    import sqlite3
++    from hermes_cli import kanban_db as kb
++    from hermes_cli.kanban_db_connect import connect_closing
++    from hermes_cli.kanban_session_route import (RouteReservations, load_frozen_route,
++                                                 route_key_for, write_frozen_route)
++    from gateway.session_local_recovery import restore_local_session
++    from gateway.session_policy import restore_policy
++    from gateway.run import _load_gateway_config
++    authority = connection.authority
++    board = kb._require_slug(params['board'])
++    board_path = (Path(params['db']).resolve(strict=True) if 'db' in params
++                  else kb.kanban_db_path(board=board).resolve())
++    with closing(sqlite3.connect(board_path.as_uri() + '?mode=ro', uri=True)) as bconn:
++        bconn.row_factory = sqlite3.Row
++        task = kb.get_task(bconn, params['task_id'])
++        if task is None:
++            raise AuthorityRefusal('invalid_kanban_claim')
++        marker = bconn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? "
++                               "AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
++                               (params['task_id'], params['run_id'])).fetchone()
++        frozen = load_frozen_route(bconn, params['task_id'], params['run_id'])
++    profile = task.assignee
++    if not profile:
++        raise AuthorityRefusal('stale_kanban_claim')  # a dispatched card always carries its assignee
++    reservations = RouteReservations()
++    route_key = route_key_for(route.name)
++    if frozen is not None:
++        if frozen.get('claim_lock') != params.get('claim_lock') or frozen.get('run_id') != params.get('run_id'):
++            raise AuthorityRefusal('stale_kanban_claim')
++        sid = frozen.get('session_id')
++        if marker is None and not reservations.verify_attempt(
++                profile=profile, route_key=route_key, task_id=params['task_id'],
++                run_id=params['run_id'], claim_lock=params['claim_lock']):
++            raise AuthorityRefusal('session_route_mismatch')
++        if store.sessions.get(sid) is None:
++            # Never migrate a vanished frozen session: the old attempt may have had
++            # side effects a replay would repeat. Stop and let the operator decide.
++            raise AuthorityRefusal('session_route_vanished')
++        ref = restore_local_session(authority, sid)
++        policy = restore_policy(frozen['policy'])
++        return ref, policy, {}
++    # First admission: validate the claim, then reserve-check, resolve, freeze.
++    policy, private = build_kanban_policy(connection, params, _load_gateway_config())
++    if not reservations.verify_attempt(profile=profile, route_key=route_key, task_id=params['task_id'],
++                                       run_id=params['run_id'], claim_lock=params['claim_lock']):
++        raise AuthorityRefusal('session_route_mismatch')
++    ref = _resolve_or_create_routed_session(connection, route, store, task)
++    clash = [row for row in reservations.find_by_session(profile=profile, session_id=ref.session_id)
++             if row.get('task_id') != params['task_id'] or row.get('run_id') != params['run_id']]
++    if clash:
++        # A different route already bound this session (a continuation title or
++        # a rename would otherwise slip past the per-name key).
++        raise AuthorityRefusal('session_route_conflict')
++    frozen_payload = {'name': route.name, 'route_key': route_key, 'route_db': str(reservations.path),
++                      'board': params['board'], 'profile': profile, 'db': str(board_path),
++                      'task_id': params['task_id'], 'run_id': params['run_id'],
++                      'claim_lock': params['claim_lock'], 'session_id': ref.session_id,
++                      'policy': asdict(policy)}
++    with connect_closing(board_path) as wconn, kb.write_txn(wconn):
++        write_frozen_route(wconn, params['task_id'], params['run_id'], frozen_payload)
++    reservations.bind_session(profile=profile, route_key=route_key, session_id=ref.session_id,
++                              task_id=params['task_id'], run_id=params['run_id'],
++                              claim_lock=params['claim_lock'])
++    return ref, policy, private
++
++
++def _resolve_or_create_routed_session(connection, route, store, task):
++    """The named session: reused when the title resolves to exactly one, created
++    (visible, titled) when it does not exist.
++
++    Same-name rows beyond the resolved session's compression lineage stop the
++    attempt — the patch refuses to guess which one the operator meant (stricter
++    than the native latest-wins rule, and deliberately so).
++    """
++    from gateway.session_local import create_local_session
++    from gateway.session_local_title import resolve_titled_session, title_new_session
++    from gateway.session_managed_worker import _compression_ancestors
++    authority, actor = connection.authority, connection.actor
++    ref = resolve_titled_session(authority, actor, route.name, missing_ok=True)
++    resolved_sid = ref.session_id if ref is not None else None
++    other = store.sessions.title_holder(route.name, excluding=resolved_sid or '')
++    if other is not None and (resolved_sid is None
++                              or other not in _compression_ancestors(store, resolved_sid)):
++        reason = 'session_route_ambiguous' if ref is not None else 'session_route_archived'
++        raise AuthorityRefusal(reason, detail=route.name)
++    if ref is not None:
++        return ref
++    params = {'cwd': task.workspace_path} if task.workspace_path else {}
++    ref = create_local_session(authority, actor, params)
++    title_new_session(authority, ref, route.name)
++    return ref
++
++
+ async def run_task(connection, params):
+     if not connection.native_owner or 'session:create' not in connection.actor.capabilities:
+         raise AuthorityRefusal('permission_denied')
+@@ -102,19 +233,29 @@ async def run_task(connection, params):
+     # task closes. Retry checks the saved claim, never reinterprets updated cards.
+     request_id = 'kanban:' + json.dumps([params.get('board'), params.get('task_id'), params.get('run_id')], separators=(',', ':'))
+     sid = local_session_id(authority.profile_id, connection.actor.subject, request_id)
+-    saved = store.bindings.receipt(sid) if store.sessions.get(sid) is not None else None
+-    if saved is not None:
+-        policy = restore_policy(saved.policy)
+-        context = json.loads(policy.kanban_json or '{}')
+-        if (not connection.native_owner or set(params) not in ({'board', 'task_id', 'run_id', 'claim_lock'}, {'board', 'task_id', 'run_id', 'claim_lock', 'db'})
+-                or any(params[k] != context.get(k) for k in params)):
+-            raise AuthorityRefusal('permission_denied')
+-        from gateway.session_local_recovery import restore_local_session
+-        ref = restore_local_session(authority, sid)
++    # Dispatching-Spawn patch: a card whose description opens with a Session:
++    # header runs in that named durable session instead of the attempt-derived
++    # worker session; the freeze keeps retries of the same attempt idempotent.
++    route_target = _routed_card_target(params)
++    if route_target is not None and route_target.error is not None:
++        raise AuthorityRefusal('invalid_session_route', detail=route_target.error)
++    if route_target is not None:
++        ref, policy, private = _routed_task_session(connection, params, route_target, store)
++        saved = _ROUTED_SESSION
+     else:
+-        policy, private = build_kanban_policy(connection, params, _load_gateway_config())
+-        ref = create_local_session(authority, connection.actor, {'request_id': request_id},
+-                                   trusted_policy=policy, trusted_secrets=private)
++        saved = store.bindings.receipt(sid) if store.sessions.get(sid) is not None else None
++        if saved is not None:
++            policy = restore_policy(saved.policy)
++            context = json.loads(policy.kanban_json or '{}')
++            if (not connection.native_owner or set(params) not in ({'board', 'task_id', 'run_id', 'claim_lock'}, {'board', 'task_id', 'run_id', 'claim_lock', 'db'})
++                    or any(params[k] != context.get(k) for k in params)):
++                raise AuthorityRefusal('permission_denied')
++            from gateway.session_local_recovery import restore_local_session
++            ref = restore_local_session(authority, sid)
++        else:
++            policy, private = build_kanban_policy(connection, params, _load_gateway_config())
++            ref = create_local_session(authority, connection.actor, {'request_id': request_id},
++                                       trusted_policy=policy, trusted_secrets=private)
+     from hermes_cli.kanban_db_connect import connect_closing
+     from hermes_cli import kanban_db as kb
+     import os
+@@ -159,7 +300,11 @@ async def run_task(connection, params):
+     # attempt main committed without it resubmits unmarked (same digest, original receipt).
+     card = None
+     if committed is None or 'kanban_card_v1' in committed.payload:
+-        card = {'board': context.get('board'), 'task_id': params['task_id'], 'run_id': params['run_id']}
++        # Dispatching-Spawn patch: 'db' rides with the card marker so the owner
++        # can re-freeze the routed execution policy without guessing the board
++        # db path (a fenced worker's pinned env is not visible to the owner).
++        card = {'board': context.get('board'), 'task_id': params['task_id'], 'run_id': params['run_id'],
++                'db': context.get('db')}
+     receipt = await authority.submit(connection.actor, Submission(request_id, ref, payload, 'queue'),
+                                      _kanban_card=card)
+     return {'session_id': ref.session_id, 'receipt': asdict(receipt)}
+@@ -327,6 +472,11 @@ def _record_worker_result(context, code, last_output):
+             kb._append_event(conn, context['task_id'], 'worker_result',
+                 {'pid': os.getpid(), 'claim_lock': context['claim_lock'], 'exit_code': code,
+                  'last_output': last_output}, run_id=context['run_id'])
++            # Dispatching-Spawn patch: this attempt's turns are done; release the
++            # named-session reservation. The session's submit queue serialises
++            # any successor turn; the dispatcher sweep is the backstop.
++            from hermes_cli.kanban_session_route import release_route_after_result
++            release_route_after_result(conn, context)
+ 
+ 
+ def record_worker_loss(policy, reason, *, pid=None, bound=False):
+diff --git a/gateway/session_managed_worker.py b/gateway/session_managed_worker.py
+index a4eaaef5e96..a31eca78caf 100644
+--- a/gateway/session_managed_worker.py
++++ b/gateway/session_managed_worker.py
+@@ -37,9 +37,22 @@ class ManagedExecutionUnknown(RuntimeError):
+     """The committed unknown verdict stops the FIFO without forging failed settlement."""
+ 
+ 
+-def managed_policy(authority, ref):
++def managed_policy(authority, ref, row=None):
++    """``policy`` when its session executes out of process, else ``None``.
++
++    ``row`` (the admission row) lets a routed card's turn run under the kanban
++    execution policy frozen to its run (Dispatching-Spawn patch) even though
++    the durable session's own policy is an ordinary one: history is shared,
++    control (tools, budget, claim) is bound per attempt.
++    """
+     from gateway.session_policy import policy_for_source
+-    return policy_if_managed(policy_for_source(authority.runner, authority.sessions[ref.session_id].source))
++    policy = policy_for_source(authority.runner, authority.sessions[ref.session_id].source)
++    if policy is not None and policy.kanban_json is None and row is not None:
++        from hermes_cli.kanban_session_route import routed_kanban_policy
++        injected = routed_kanban_policy(row)
++        if injected is not None:
++            policy = injected
++    return policy_if_managed(policy)
+ 
+ 
+ def policy_if_managed(policy):
+-- 
+2.54.0 (Apple Git-157)
+

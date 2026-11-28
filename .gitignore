@@ -1,0 +1,8 @@
+.DS_Store
+._*
+__pycache__/
+*.pyc
+.pytest_cache/
+.devtools/
+docs/internal/
+*.log

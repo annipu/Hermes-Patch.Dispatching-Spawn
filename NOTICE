@@ -1,0 +1,12 @@
+Hermes-Patch.Dispatching-Spawn
+Copyright 2026 Annipu Technology (上海安尼普科技有限公司)
+
+This repository is a source-level patch for Hermes Agent
+(https://github.com/NousResearch/hermes-agent), which is Copyright Nous
+Research and distributed under the MIT License. The files under patches/ are
+diffs against that upstream code (baseline pinned in patches/manifest.json);
+the new modules, tests and scripts in this repository are Copyright Annipu
+Technology and MIT-licensed (see LICENSE).
+
+This repository does not redistribute the upstream source tree: applying the
+patch requires your own Hermes checkout at the pinned baseline commit.

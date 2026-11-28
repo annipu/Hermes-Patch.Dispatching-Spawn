@@ -1,0 +1,59 @@
+{
+  "name": "Hermes-Patch.Dispatching-Spawn",
+  "version": "0.1.0",
+  "description": "Persistent named-session routing for Hermes Kanban cards",
+  "upstream": {
+    "repo": "NousResearch/hermes-agent",
+    "version": "v0.23.4",
+    "base_commit": "8fc0374447313e276f6b9a2764bfc750190c966a"
+  },
+  "patches": [
+    "patches/0001-feat-kanban-session-route-core-header-parsing-reserv.patch",
+    "patches/0002-feat-kanban-dispatcher-admission-gate-for-named-sess.patch",
+    "patches/0003-feat-kanban-owner-admission-routes-named-session-car.patch"
+  ],
+  "files": [
+    {
+      "path": "hermes_cli/kanban_session_route.py",
+      "status": "new",
+      "sha256_before": null,
+      "sha256_after": "11e43f1869fd5d56620e37528d46077e9159cefdec9f39cc296d0dff8b192903"
+    },
+    {
+      "path": "hermes_cli/kanban_db_dispatch.py",
+      "status": "modified",
+      "sha256_before": "d85172a0351687c2fb2b634deadd12b651e459e54ef0849cb5faa5867aed5eec",
+      "sha256_after": "1a9f560a3cedd06a3857895d413c02f265d306be52f8ac807688bb008d063dcd"
+    },
+    {
+      "path": "gateway/session_kanban.py",
+      "status": "modified",
+      "sha256_before": "fe5f3726a382c43cd5eff6ce2912d58240775731c34d737939fb491db32ef3df",
+      "sha256_after": "9705dd4d9a0687793cd823f26ad43b27c3eaf463c4800026a28878b30bca194d"
+    },
+    {
+      "path": "gateway/session_managed_worker.py",
+      "status": "modified",
+      "sha256_before": "1f55e685f224561f84020b99b8cadfdd743dd3deea3d2fcbe000e4ea8fadbaba",
+      "sha256_after": "69deb171b84e52f5cc0412ddb8b0f89b39b0bbd6419b8fe21db13f955bf29c1a"
+    },
+    {
+      "path": "gateway/session_ingress.py",
+      "status": "modified",
+      "sha256_before": "060e9b3a65c876f1a3d4a10c3d2e4fea9251348611530bf60eebec1174ffa732",
+      "sha256_after": "18e8d3277365fb8bb5026c7365b81ed7f5447bf6c429f7ec88f74f7366cb9d72"
+    },
+    {
+      "path": "tests/hermes_cli/test_kanban_session_route.py",
+      "status": "new",
+      "sha256_before": null,
+      "sha256_after": "f8d8a2eeeaf35fcae2e60f4b7a9fecc95998b7022c3d9c00427287326ab62961"
+    },
+    {
+      "path": "tests/hermes_cli/test_kanban_dispatch_session_route.py",
+      "status": "new",
+      "sha256_before": null,
+      "sha256_after": "67c75161eaf0b44dd7a3972b098c57fd512515e9d63ce012d8c8a6884157659f"
+    }
+  ]
+}
