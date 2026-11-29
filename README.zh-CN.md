@@ -6,7 +6,7 @@
 
 - 上游基线：[NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) `v0.23.4` @ `8fc037444731`（见 `patches/manifest.json`）
 - 形态：纯源码补丁（`git am` 应用），不引入第二个插件开关
-- 状态：**v0.1.0 预发布**——单元/集成测试通过，整机验收（真实 gateway 起卡执行）尚未执行，见[已知限制](#已知限制-v010)
+- 状态：**v0.1.1**——修复 v0.1.0 预留域路径分裂（owner 受理 handler 在按受理 profile 的上下文切换下解析到第二个空预留域文件，所有合法路由尝试被 `session_route_mismatch` 拒绝）；47 项单元/集成测试通过；端到端主链路已在干净隔离验收机（**不设** `HERMES_KANBAN_ROUTES_DB`）上验证——路由卡完成（worker exit 0），后续同名卡复用同一持久会话。设计文档 §9 矩阵的剩余项见[已知限制](#已知限制-v011)
 
 ## 用法
 
@@ -74,9 +74,10 @@ python3 -m pytest tests/hermes_cli/test_kanban_session_route.py tests/hermes_cli
 - **重试幂等**：同一 attempt 重连沿用冻结的会话 ID；冻结会话消失时停下告警（不自动迁移，防重复执行副作用）
 - 详细设计：`docs/DESIGN.md`
 
-## 已知限制 v0.1.0
+## 已知限制 v0.1.1
 
-- **未做整机验收**：44 项单元/集成测试（真实 SQLite 板库）通过，原生 kanban 测试批次回归无补丁引入的失败；但"真实 gateway + 真实 worker 全链路"（设计文档 §9 验收矩阵）尚未执行——按项目流程，整机验收方案确认后才执行
+- **验收覆盖（部分）**：端到端主链路已在干净隔离验收机、不设任何 routes-db override 的条件下验证——路由卡完成（worker exit 0）、具名会话只创建一次并被后续同名卡复用、预留随完成与失败重试正确释放。设计文档 §9 矩阵中尚未执行：完成后人工续聊、跨板并发互斥整机用例、B/C 组故障注入用例。47 项单元/集成测试（真实 SQLite 板库）通过，原生 kanban 回归批次无补丁引入的失败。
+- **v0.1.1 修复**：预留域默认路径改经 `kanban_home()` 解析（板库自身使用的共享 Kanban 实例根：`HERMES_KANBAN_HOME` override，否则进程默认根）。v0.1.0 经上下文本地 hermes home 解析，导致 dispatcher 与 owner 受理 handler 看到不同的域文件；显式 `HERMES_KANBAN_ROUTES_DB` 钉定保持原优先级。
 - 归档会话处置（仅归档匹配存在时拒绝 `session_route_archived`）为保守实现，最终语义待项目侧裁决
 - 跨板互斥依赖各板 dispatcher tick 的 sweep 清理死预留；某板 dispatcher 长期停止时其预留会滞留（不影响正确性，只影响该路由名的释放时效）
 - 本补丁只保证 `dispatch_once` 共用路径的准入语义（gateway 自动派发、CLI 手动 `hermes kanban dispatch`、dashboard 直调入口实际全部经过该函数）

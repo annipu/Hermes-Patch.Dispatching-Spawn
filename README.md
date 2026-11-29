@@ -6,7 +6,7 @@ Persistent named-session routing for Hermes's native Kanban: a card can name the
 
 - Upstream baseline: [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) `v0.23.4` @ `8fc037444731` (see `patches/manifest.json`)
 - Form: a pure source patch (applied with `git am`); no second plugin toggle
-- Status: **v0.1.0 prerelease** — unit/integration tests pass; full-machine acceptance (a real gateway running a card end to end) has not been executed, see [Known Limitations](#known-limitations-v010)
+- Status: **v0.1.1** — fixes the v0.1.0 reservation-domain path split (the owner's admission handler, running with a context override naming the assignee's profile, resolved a second empty domain file and refused every routed attempt with `session_route_mismatch`); 47 unit/integration tests pass; the end-to-end happy path is verified on a clean isolated acceptance host **without** `HERMES_KANBAN_ROUTES_DB` — a routed card completes with worker exit 0 and a later card with the same header reuses the same durable session. Remaining design-doc §9 items are listed under [Known Limitations](#known-limitations-v011)
 
 ## Usage
 
@@ -73,9 +73,10 @@ card(ready) → dispatch gate → claim → spawn submitter → owner admission 
 - **Idempotent retries**: a reconnect of the same attempt reuses the frozen session id; a vanished frozen session stops the attempt (no auto-migration, to avoid repeating side effects)
 - Full design: `docs/DESIGN.md` (Chinese)
 
-## Known Limitations (v0.1.0)
+## Known Limitations (v0.1.1)
 
-- **Full-machine acceptance not executed**: 44 unit/integration tests (real SQLite boards) pass and the native kanban regression batch shows no patch-introduced failures; the "real gateway + real worker end-to-end" matrix (design doc §9) is still pending — per project process it runs only after the acceptance plan is confirmed
+- **Acceptance coverage (partial)**: the end-to-end happy path is verified on a clean isolated acceptance host without any routes-db override — a routed card completes (worker exit 0), the named session is created once and reused by a later card with the same header, and reservations release on completion and after failed retries. Not yet executed from the design-doc §9 matrix: human follow-up turns in the completed session, the live cross-board concurrent-mutex case, and the B/C-group failure-injection cases. 47 unit/integration tests (real SQLite boards) pass; the native kanban regression batch shows no patch-introduced failures.
+- **v0.1.1 fix**: the reservation domain's default path now resolves through `kanban_home()` — the shared Kanban instance root the board db itself uses (`HERMES_KANBAN_HOME` override, else the process default root). v0.1.0 resolved it through the context-local hermes home, so the dispatcher and the owner's admission handler saw different domain files; the explicit `HERMES_KANBAN_ROUTES_DB` pin keeps its priority.
 - Archived-session handling (refusing when only an archived match exists, `session_route_archived`) is a conservative implementation; the final semantics await a project-side ruling
 - Cross-board mutual exclusion depends on each board dispatcher's sweep tick to clear dead reservations; a board whose dispatcher stops for a long time leaves its reservations stale (correctness is unaffected, only the release timing of that route name)
 - The patch guarantees admission semantics on the shared `dispatch_once` path (gateway auto-dispatch, manual CLI `hermes kanban dispatch` and the dashboard entry all go through that function)

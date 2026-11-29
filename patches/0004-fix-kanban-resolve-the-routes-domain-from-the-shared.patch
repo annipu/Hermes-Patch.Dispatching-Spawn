@@ -1,0 +1,159 @@
+From c53674a42966dc162ee5612707c1d3b5d620cf7b Mon Sep 17 00:00:00 2001
+From: "Hermes (Annipu)" <hermes@annipu.local>
+Date: Sun, 29 Nov 2026 11:10:45 +0800
+Subject: [PATCH] fix(kanban): resolve the routes domain from the shared Kanban
+ root
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The default routes-db path resolved through the context-local hermes home.
+The owner's admission handler runs while a context override names the
+assignee's profile, so it forked a second empty domain file under the
+profile home: the dispatcher reserved on one file, the owner verified
+against the other, and every legitimate attempt was refused with
+session_route_mismatch.
+
+Resolve the default through kanban_home() — the same shared instance
+root the board db itself uses (HERMES_KANBAN_HOME override, else the
+process default root, shared across profiles by design) — so dispatcher
+and owner contexts see one domain file. The explicit
+HERMES_KANBAN_ROUTES_DB pin keeps its priority. Cross-context regression
+tests bind the owner's profile-home override while the dispatcher side
+holds the reservation.
+---
+ hermes_cli/kanban_session_route.py            | 20 ++++-
+ tests/hermes_cli/test_kanban_session_route.py | 76 +++++++++++++++++++
+ 2 files changed, 92 insertions(+), 4 deletions(-)
+
+diff --git a/hermes_cli/kanban_session_route.py b/hermes_cli/kanban_session_route.py
+index 9c2e1d766c8..cc626fbfc89 100644
+--- a/hermes_cli/kanban_session_route.py
++++ b/hermes_cli/kanban_session_route.py
+@@ -11,7 +11,9 @@ reservations whose attempt is no longer running. Cards without the header keep
+ the stock behaviour (a fresh worker session per attempt) unchanged.
+ 
+ Reservation domain: one SQLite file shared by every board
+-(``HERMES_KANBAN_ROUTES_DB`` pins it, default ``<HERMES_HOME>/kanban-routes.db``),
++(``HERMES_KANBAN_ROUTES_DB`` pins it, default ``<kanban_home>/kanban-routes.db``
++— the same shared instance root as the board db, never the context-local
++hermes home),
+ keyed by (assignee profile, route key) so a name stays private to its profile
+ while two cards on different boards cannot both take the same session.
+ """
+@@ -111,12 +113,22 @@ CREATE TABLE IF NOT EXISTS route_reservations (
+ 
+ 
+ def routes_db_path() -> Path:
+-    """``HERMES_KANBAN_ROUTES_DB`` pins it; default ``<HERMES_HOME>/kanban-routes.db``."""
++    """``HERMES_KANBAN_ROUTES_DB`` pins it; default ``<kanban_home>/kanban-routes.db``.
++
++    The default resolves through the shared Kanban instance root — the same
++    root the board db itself uses, shared across profiles BY DESIGN — never
++    through the context-local hermes home: the owner's admission handler runs
++    while a context override names the assignee's profile, and a
++    profile-relative default forked a second empty domain file there. The
++    dispatcher then reserved on one file while the owner verified against the
++    other, and every legitimate attempt was refused with
++    ``session_route_mismatch``.
++    """
+     pin = os.environ.get('HERMES_KANBAN_ROUTES_DB', '').strip()
+     if pin:
+         return Path(pin)
+-    from hermes_constants import get_hermes_home
+-    return Path(get_hermes_home()) / 'kanban-routes.db'
++    from hermes_cli.kanban_db import kanban_home
++    return Path(kanban_home()) / 'kanban-routes.db'
+ 
+ 
+ @contextmanager
+diff --git a/tests/hermes_cli/test_kanban_session_route.py b/tests/hermes_cli/test_kanban_session_route.py
+index 1c21fa20b5b..7fc7d5b9ec9 100644
+--- a/tests/hermes_cli/test_kanban_session_route.py
++++ b/tests/hermes_cli/test_kanban_session_route.py
+@@ -227,6 +227,82 @@ def test_concurrent_reserves_exactly_one_wins(routes_pin):
+     assert all(holder is not None for token, holder in outcomes if token is None)
+ 
+ 
++# ---- Default domain location (cross-context) -------------------------------
++# The dispatcher resolves the domain from the process env; the owner's admission
++# handler runs while a context-local home override names the assignee's profile
++# (the same switch the live gateway makes per connection). The default must
++# resolve through kanban_home() — the root the board itself shares across
++# profiles BY DESIGN — never through the override-aware get_hermes_home(), or
++# the owner forks a second empty domain file under the profile home and refuses
++# every legitimate attempt with session_route_mismatch.
++
++
++@pytest.fixture
++def default_domain_env(tmp_path, monkeypatch):
++    root = tmp_path / "home"
++    (root / "profiles" / "talpha").mkdir(parents=True)
++    (root / "config.yaml").write_text("model:\n  default: mock-model\n")
++    monkeypatch.setenv("HERMES_HOME", str(root))
++    for var in ("HERMES_KANBAN_ROUTES_DB", "HERMES_KANBAN_HOME", "HERMES_KANBAN_DB",
++                "HERMES_KANBAN_BOARD", "HERMES_KANBAN_WORKSPACES_ROOT"):
++        monkeypatch.delenv(var, raising=False)
++    return root
++
++
++def _owner_profile_context(root):
++    from hermes_constants import set_hermes_home_override
++    return set_hermes_home_override(str(root / "profiles" / "talpha"))
++
++
++def test_default_domain_survives_owner_profile_context(default_domain_env):
++    dispatcher_path = routes_db_path()
++    r = RouteReservations()
++    token, _ = r.try_reserve(profile="talpha", route_key="name:Alpha", board=None, task_id="t1")
++    assert token is not None
++    assert r.bind_attempt(profile="talpha", route_key="name:Alpha", task_id="t1", run_id=1,
++                          claim_lock="host:1", token=token) is True
++    reset = _owner_profile_context(default_domain_env)
++    try:
++        assert routes_db_path() == dispatcher_path
++        assert RouteReservations().verify_attempt(
++            profile="talpha", route_key="name:Alpha", task_id="t1", run_id=1,
++            claim_lock="host:1") is True
++    finally:
++        from hermes_constants import reset_hermes_home_override
++        reset_hermes_home_override(reset)
++    assert not (default_domain_env / "profiles" / "talpha" / "kanban-routes.db").exists()
++
++
++def test_default_domain_release_from_owner_context(default_domain_env):
++    r = RouteReservations()
++    token, _ = r.try_reserve(profile="talpha", route_key="name:Alpha", board=None, task_id="t1")
++    assert token is not None
++    assert r.bind_attempt(profile="talpha", route_key="name:Alpha", task_id="t1", run_id=2,
++                          claim_lock="host:2", token=token) is True
++    reset = _owner_profile_context(default_domain_env)
++    try:
++        assert RouteReservations().release_attempt(
++            profile="talpha", route_key="name:Alpha", task_id="t1", run_id=2,
++            claim_lock="host:2") == 1
++    finally:
++        from hermes_constants import reset_hermes_home_override
++        reset_hermes_home_override(reset)
++    assert r.find(profile="talpha", route_key="name:Alpha") is None
++
++
++def test_kanban_home_env_pins_domain_for_both_contexts(default_domain_env, tmp_path, monkeypatch):
++    override_root = tmp_path / "kanban-home"
++    monkeypatch.setenv("HERMES_KANBAN_HOME", str(override_root))
++    dispatcher_path = routes_db_path()
++    assert dispatcher_path == override_root / "kanban-routes.db"
++    reset = _owner_profile_context(default_domain_env)
++    try:
++        assert routes_db_path() == dispatcher_path
++    finally:
++        from hermes_constants import reset_hermes_home_override
++        reset_hermes_home_override(reset)
++
++
+ # ---- Board-side freeze helpers ---------------------------------------------
+ 
+ 
+-- 
+2.54.0 (Apple Git-157)
+
