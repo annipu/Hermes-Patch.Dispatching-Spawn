@@ -1,0 +1,78 @@
+From 145b52a6ab9d0986bbe5d0ca31e639669dc6194a Mon Sep 17 00:00:00 2001
+From: "Hermes (Annipu)" <hermes@annipu.local>
+Date: Sun, 29 Nov 2026 14:23:40 +0800
+Subject: [PATCH] fix(kanban): headless cards must keep stock admission
+ (v0.1.2)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+_routed_card_target passed the parsed SessionHeader through unchanged.
+SessionHeader is never None — a card without the Session: header came
+back as (name=None, error=None), run_task's is-not-None branch took
+the routed path for every card, and admission crashed on
+route_key_for(None) before any worker ran: the headless card burned
+its failure budget on request_failed (found by the gate run on a clean
+isolated acceptance host).
+
+Filter on header.specified: only a card whose body opens with the
+Session: header routes; everything else keeps stock admission. Adds
+the owner-side regression test (48 unit/integration tests pass).
+---
+ gateway/session_kanban.py                     |  6 ++++-
+ .../test_kanban_dispatch_session_route.py     | 25 +++++++++++++++++++
+ 2 files changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/gateway/session_kanban.py b/gateway/session_kanban.py
+index bc42b69a201..60411b6c9d1 100644
+--- a/gateway/session_kanban.py
++++ b/gateway/session_kanban.py
+@@ -103,7 +103,11 @@ def _routed_card_target(params):
+         path = Path(params['db']).resolve(strict=True) if 'db' in params else kb.kanban_db_path(board=board).resolve()
+     except (ValueError, OSError) as exc:
+         raise AuthorityRefusal('invalid_kanban_claim') from exc
+-    return card_route_header(path, params['task_id'])
++    header = card_route_header(path, params['task_id'])
++    # SessionHeader is never None: an unscreened pass-through routed headless
++    # cards too, and admission crashed on route_key_for(None) before any worker
++    # ran. A card without the header keeps stock admission.
++    return header if header.specified else None
+ 
+ 
+ def _routed_task_session(connection, params, route, store):
+diff --git a/tests/hermes_cli/test_kanban_dispatch_session_route.py b/tests/hermes_cli/test_kanban_dispatch_session_route.py
+index bcc629746d3..a6d442c9316 100644
+--- a/tests/hermes_cli/test_kanban_dispatch_session_route.py
++++ b/tests/hermes_cli/test_kanban_dispatch_session_route.py
+@@ -210,3 +210,28 @@ def test_routed_and_headerless_cards_dispatch_together(tmp_path, monkeypatch):
+         spawned_ids = {t for t, _, _ in res.spawned}
+     assert spawned_ids == {routed, plain}
+     assert res.skipped_session_route == []
++
++
++# ---- Owner admission: routed-card target resolution (v0.1.2 regression) ----
++
++
++def test_routed_card_target_is_none_for_headless_card(tmp_path, monkeypatch):
++    """Owner admission must route only a card whose body opens with the
++    Session: header. v0.1.1 passed the headless SessionHeader (name=None,
++    error=None) through unchanged, so run_task took the routed branch for
++    every card and crashed admission on route_key_for(None) — the headless
++    card burned its failure budget on request_failed before any worker ran."""
++    _isolated_home(tmp_path, monkeypatch)
++    from gateway.session_kanban import _routed_card_target
++    with kbc.connect() as conn:
++        headless = _create_routed(conn, "ordinary task body, no header")
++        routed = _create_routed(conn, "Session: Alpha\n\nrouted body")
++
++    def params(tid):
++        return {'board': 'default', 'task_id': tid, 'run_id': 1,
++                'claim_lock': 'host:1', 'db': str(kb.kanban_db_path(board='default'))}
++
++    assert _routed_card_target(params(headless)) is None, \
++        "a headless card must keep stock admission"
++    target = _routed_card_target(params(routed))
++    assert target is not None and target.name == "Alpha"
+-- 
+2.54.0 (Apple Git-157)
+

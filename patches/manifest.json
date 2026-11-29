@@ -1,6 +1,6 @@
 {
   "name": "Hermes-Patch.Dispatching-Spawn",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Persistent named-session routing for Hermes Kanban cards",
   "upstream": {
     "repo": "NousResearch/hermes-agent",
@@ -11,7 +11,8 @@
     "patches/0001-feat-kanban-session-route-core-header-parsing-reserv.patch",
     "patches/0002-feat-kanban-dispatcher-admission-gate-for-named-sess.patch",
     "patches/0003-feat-kanban-owner-admission-routes-named-session-car.patch",
-    "patches/0004-fix-kanban-resolve-the-routes-domain-from-the-shared.patch"
+    "patches/0004-fix-kanban-resolve-the-routes-domain-from-the-shared.patch",
+    "patches/0005-fix-kanban-headless-cards-must-keep-stock-admission-.patch"
   ],
   "files": [
     {
@@ -30,7 +31,7 @@
       "path": "gateway/session_kanban.py",
       "status": "modified",
       "sha256_before": "fe5f3726a382c43cd5eff6ce2912d58240775731c34d737939fb491db32ef3df",
-      "sha256_after": "9705dd4d9a0687793cd823f26ad43b27c3eaf463c4800026a28878b30bca194d"
+      "sha256_after": "8d1d6013db4a87366f5389c99864040e5c8d31930571a0e6c2402a640a8fc3cc"
     },
     {
       "path": "gateway/session_managed_worker.py",
@@ -54,7 +55,7 @@
       "path": "tests/hermes_cli/test_kanban_dispatch_session_route.py",
       "status": "new",
       "sha256_before": null,
-      "sha256_after": "67c75161eaf0b44dd7a3972b098c57fd512515e9d63ce012d8c8a6884157659f"
+      "sha256_after": "47927ad5d076ef816fde5e6ae48299106ef1d75edd4de722d457b0b74b451218"
     }
   ]
 }
