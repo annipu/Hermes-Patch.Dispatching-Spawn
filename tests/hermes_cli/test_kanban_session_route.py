@@ -227,6 +227,82 @@ def test_concurrent_reserves_exactly_one_wins(routes_pin):
     assert all(holder is not None for token, holder in outcomes if token is None)
 
 
+# ---- Default domain location (cross-context) -------------------------------
+# The dispatcher resolves the domain from the process env; the owner's admission
+# handler runs while a context-local home override names the assignee's profile
+# (the same switch the live gateway makes per connection). The default must
+# resolve through kanban_home() — the root the board itself shares across
+# profiles BY DESIGN — never through the override-aware get_hermes_home(), or
+# the owner forks a second empty domain file under the profile home and refuses
+# every legitimate attempt with session_route_mismatch.
+
+
+@pytest.fixture
+def default_domain_env(tmp_path, monkeypatch):
+    root = tmp_path / "home"
+    (root / "profiles" / "talpha").mkdir(parents=True)
+    (root / "config.yaml").write_text("model:\n  default: mock-model\n")
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    for var in ("HERMES_KANBAN_ROUTES_DB", "HERMES_KANBAN_HOME", "HERMES_KANBAN_DB",
+                "HERMES_KANBAN_BOARD", "HERMES_KANBAN_WORKSPACES_ROOT"):
+        monkeypatch.delenv(var, raising=False)
+    return root
+
+
+def _owner_profile_context(root):
+    from hermes_constants import set_hermes_home_override
+    return set_hermes_home_override(str(root / "profiles" / "talpha"))
+
+
+def test_default_domain_survives_owner_profile_context(default_domain_env):
+    dispatcher_path = routes_db_path()
+    r = RouteReservations()
+    token, _ = r.try_reserve(profile="talpha", route_key="name:Alpha", board=None, task_id="t1")
+    assert token is not None
+    assert r.bind_attempt(profile="talpha", route_key="name:Alpha", task_id="t1", run_id=1,
+                          claim_lock="host:1", token=token) is True
+    reset = _owner_profile_context(default_domain_env)
+    try:
+        assert routes_db_path() == dispatcher_path
+        assert RouteReservations().verify_attempt(
+            profile="talpha", route_key="name:Alpha", task_id="t1", run_id=1,
+            claim_lock="host:1") is True
+    finally:
+        from hermes_constants import reset_hermes_home_override
+        reset_hermes_home_override(reset)
+    assert not (default_domain_env / "profiles" / "talpha" / "kanban-routes.db").exists()
+
+
+def test_default_domain_release_from_owner_context(default_domain_env):
+    r = RouteReservations()
+    token, _ = r.try_reserve(profile="talpha", route_key="name:Alpha", board=None, task_id="t1")
+    assert token is not None
+    assert r.bind_attempt(profile="talpha", route_key="name:Alpha", task_id="t1", run_id=2,
+                          claim_lock="host:2", token=token) is True
+    reset = _owner_profile_context(default_domain_env)
+    try:
+        assert RouteReservations().release_attempt(
+            profile="talpha", route_key="name:Alpha", task_id="t1", run_id=2,
+            claim_lock="host:2") == 1
+    finally:
+        from hermes_constants import reset_hermes_home_override
+        reset_hermes_home_override(reset)
+    assert r.find(profile="talpha", route_key="name:Alpha") is None
+
+
+def test_kanban_home_env_pins_domain_for_both_contexts(default_domain_env, tmp_path, monkeypatch):
+    override_root = tmp_path / "kanban-home"
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(override_root))
+    dispatcher_path = routes_db_path()
+    assert dispatcher_path == override_root / "kanban-routes.db"
+    reset = _owner_profile_context(default_domain_env)
+    try:
+        assert routes_db_path() == dispatcher_path
+    finally:
+        from hermes_constants import reset_hermes_home_override
+        reset_hermes_home_override(reset)
+
+
 # ---- Board-side freeze helpers ---------------------------------------------
 
 

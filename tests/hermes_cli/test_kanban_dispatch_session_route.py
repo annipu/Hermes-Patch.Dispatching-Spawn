@@ -210,3 +210,28 @@ def test_routed_and_headerless_cards_dispatch_together(tmp_path, monkeypatch):
         spawned_ids = {t for t, _, _ in res.spawned}
     assert spawned_ids == {routed, plain}
     assert res.skipped_session_route == []
+
+
+# ---- Owner admission: routed-card target resolution (v0.1.2 regression) ----
+
+
+def test_routed_card_target_is_none_for_headless_card(tmp_path, monkeypatch):
+    """Owner admission must route only a card whose body opens with the
+    Session: header. v0.1.1 passed the headless SessionHeader (name=None,
+    error=None) through unchanged, so run_task took the routed branch for
+    every card and crashed admission on route_key_for(None) — the headless
+    card burned its failure budget on request_failed before any worker ran."""
+    _isolated_home(tmp_path, monkeypatch)
+    from gateway.session_kanban import _routed_card_target
+    with kbc.connect() as conn:
+        headless = _create_routed(conn, "ordinary task body, no header")
+        routed = _create_routed(conn, "Session: Alpha\n\nrouted body")
+
+    def params(tid):
+        return {'board': 'default', 'task_id': tid, 'run_id': 1,
+                'claim_lock': 'host:1', 'db': str(kb.kanban_db_path(board='default'))}
+
+    assert _routed_card_target(params(headless)) is None, \
+        "a headless card must keep stock admission"
+    target = _routed_card_target(params(routed))
+    assert target is not None and target.name == "Alpha"
