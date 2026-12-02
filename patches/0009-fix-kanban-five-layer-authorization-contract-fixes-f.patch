@@ -1,0 +1,319 @@
+From 48ffd581d559934261955c3dbbd96fd7161895b1 Mon Sep 17 00:00:00 2001
+From: Panda Zhang <panda@Pandas-Mac-mini.local>
+Date: Tue, 1 Dec 2026 22:39:47 +0800
+Subject: [PATCH 3/4] fix(kanban): five-layer authorization/contract fixes for
+ maintenance pre-compress (isolated acceptance round 2)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- prescan title resolve via direct persistence read (resolve_titled_session restore chain has owner-loop thread constraints; prescan is a trusted in-proc reader)
+- maintenance actor gains session:operator (authorize's LOCAL owner/operator gate: same_owner(user_id, subject)=False requires operator — session_automation producer precedent)
+- restore-before-compress on owner loop (cold-session mutate refused by cold-history authorization; restored-live skips it — desktop /compress same mechanism)
+- compress payload via native compress_payload('') (hand-rolled {'focus': ''} is invalid; empty args = full compress, no focus key)
+- expected_generation fence (mutate_runtime_session requires non-None generation for compress — B-group client fence form)
+- profile runtime scope wrap via _async_profile_runtime_scope (UnscopedSecretError official fix path; root from registry.launch.profile_id — pure string, no gateway.run import, no manifest IO that trips home_io_guard)
+- fail-closed hold on prescan exception; full tracebacks on restore/compress failures
+81 tests green (no-pipe real exit codes); isolated causal-chain acceptance: over-limit -> gate skip -> native compress (1.2s) -> under-limit recheck -> release -> next-tick dispatch -> done, failures=0, no new session, route intact
+---
+ gateway/kanban_maintenance.py               | 135 ++++++++++++++++++--
+ tests/hermes_cli/test_kanban_maintenance.py |  72 ++++++++++-
+ 2 files changed, 194 insertions(+), 13 deletions(-)
+
+diff --git a/gateway/kanban_maintenance.py b/gateway/kanban_maintenance.py
+index fc9ccaa28cc..73976629212 100644
+--- a/gateway/kanban_maintenance.py
++++ b/gateway/kanban_maintenance.py
+@@ -42,10 +42,23 @@ _EXHAUSTED_RECHECK_SECONDS = 60.0
+ 
+ 
+ def _actor_for(authority, route_key):
+-    """维护系统身份（api_server_authority_runs 的 SessionActor 构造同款模式）。"""
++    """维护系统身份（api_server_authority_runs 的 SessionActor 构造同款模式）。
++
++    能力集（最小必要，逐项对照授权链实测检查点）：
++    - session:control — mutate ``_authorize_control`` 主检查；
++    - session:read — ``authorize`` capability 检查；
++    - session:operator — ``SessionAuthority.authorize`` 尾部对 LOCAL platform
++      会话的非 owner 操作通道（``same_owner(user_id, subject)`` 为 False 时
++      必需——2026-12-01 隔离轮 restore 失败的真实根因：代码证据为 authorize
++      主体 LOCAL/same_owner/session:operator 三条件门）。subject 保持
++      ``kanban-maintenance``（真实身份，收据/日志可追溯），不伪造 owner
++      subject。（session:create 假说已由契约检查否定：stage_local_session
++      调用者仅 session_controls.py:532 的 create RPC 路径，恢复链不经它。）
++    """
+     from gateway.session_contract import SessionActor
+     return SessionActor(_MAINTE_SUBJECT, authority.profile_id,
+-                        frozenset({'session:control', 'session:read'}),
++                        frozenset({'session:control', 'session:read',
++                                   'session:operator'}),
+                         f'{_MAINTE_SUBJECT}:{route_key}')
+ 
+ 
+@@ -103,10 +116,27 @@ def _session_capacity(authority, session_id):
+                                 kpc.archive_receipt_bytes(rows))
+ 
+ 
+-def _resolve_route_session(authority, actor, name):
+-    """Session 头名字 → 会话 ref（受理侧 resolve_titled_session 同款，missing_ok）。"""
+-    from gateway.session_local_title import resolve_titled_session
+-    return resolve_titled_session(authority, actor, name, missing_ok=True)
++def _resolve_route_session(authority, name):
++    """Session 头名字 → 会话 ref（owner 侧持久层只读 title 解析）。
++
++    prescan 是可信进程内组件（经 authority 注册表解析）：测量用的 title→id
++    走持久层只读解析（``resolve_by_title`` → ``lineage.tip``，与受理侧同
++    规则），不触发 ``resolve_titled_session`` 的授权/恢复链——该链面向不可
++    信连接 actor，其 restore 有 owner-loop 线程约束（to_thread 触发 publish
++    会被拒，实测 2026-12-01 隔离轮）。真正压缩仍经原生 ``mutate_session``
++    （claim_gate/_authorize_control 全保留）；受理侧 claim 时的权威解析不变
++    ——预压缩是尽力预防，两者不一致时以受理为准（设计稿 §5 TOCTOU 声明）。
++    """
++    from gateway.session_contract import SessionRef
++    from gateway.session_persistence import authority_persistence
++    store = authority_persistence(authority)
++    sid = store.sessions.resolve_by_title(name)
++    if not sid:
++        return None
++    tip = store.sessions.get(store.lineage.tip(sid))
++    if tip is None:
++        return None
++    return SessionRef(authority.profile_id, tip.session_id)
+ 
+ 
+ def _scan_ready_routes():
+@@ -211,9 +241,8 @@ async def maintenance_prescan(runner) -> None:
+             authority = _authority_for_profile(runner, profile)
+             if authority is None:
+                 continue
+-            actor = _actor_for(authority, route_key)
+             ref = await asyncio.to_thread(
+-                _resolve_route_session, authority, actor, info['name'])
++                _resolve_route_session, authority, info['name'])
+             if ref is None:
+                 continue  # 名字尚无会话（新卡未派发过，受理侧会建）→ 无从预检
+             verdict = await asyncio.to_thread(
+@@ -250,6 +279,49 @@ async def maintenance_prescan(runner) -> None:
+         except Exception:
+             logger.exception("kanban maintenance: route %s/%s handling failed",
+                              profile, route_key)
++            # fail-closed（隔离轮实测教训）：无法测量的路由不得当小会话派发
++            # ——持有一个退避周期的维护行让本 tick 的门跳过 claim；下个 tick
++            # 重试（瞬态失败自愈后正常流转；持续失败走维护预算→exhausted
++            # 终态可见，不当未检查直发）。
++            try:
++                token, _row = await asyncio.to_thread(
++                    kpc.try_acquire_maintenance, db, profile, route_key,
++                    session_id=None, task_id=info['tasks'][0])
++                if token is not None:
++                    await asyncio.to_thread(
++                        kpc.release_maintenance, db, profile, route_key,
++                        token=token, outcome='resolve_retry')
++            except Exception:
++                logger.exception("kanban maintenance: fail-closed hold failed "
++                                 "for %s/%s", profile, route_key)
++
++
++def _profile_home_for(runner, profile):
++    """profile 名 → 该 profile 的 home 路径（经 registry 公开契约试探验证）。
++
++    多 profile 复用网关按 ``<launch home>/profiles/<name>`` 目录约定服务次要
++    profile（session_authorities.py:185 注释：``profiles/<name>``）。root 取
++    registry.launch 的 profile_id（launch home 路径——_authority_for_profile
++    兜底同源）——纯字符串构造路径，不 import gateway.run、不读 manifest
++    （测试 home_io_guard 拦真实 home 的文件 I/O——2026-12-01 实测教训：
++    import 语句在 try 外裸抛）。候选经 registry 的 ``__contains__``
++    （= for_home(home) 非 None）验证——只用公开契约。launch profile
++    （root 自身）不在候选内：其进程默认 scope 已正确，调用方跳过包装。
++    """
++    from pathlib import Path
++    registry = getattr(runner, 'session_authorities', None)
++    if registry is None:
++        return None
++    launch = getattr(registry, 'launch', None)
++    if launch is None:
++        return None
++    try:
++        cand = Path(str(launch.profile_id)) / 'profiles' / str(profile)
++        if cand in registry:
++            return str(cand)
++    except Exception:
++        return None
++    return None
+ 
+ 
+ async def _maintenance_compress(runner, db, profile, route_key, session_id,
+@@ -266,12 +338,44 @@ async def _maintenance_compress(runner, db, profile, route_key, session_id,
+     if authority is None:
+         return
+     actor = _actor_for(authority, route_key)
++    # 冷会话（网关重启后不在 live registry）的 mutate 会被冷历史授权拒绝
++    # （unclaimed history 需创建者登录或 native transport——authorize_history
++    # 对 chat_id 非空的 native 会话返回 False，设计使然；2026-12-01 隔离轮
++    # 实测 17ms 即拒）。先在 owner loop 上 authorize(session:read) 触发同步
++    # 恢复（人工 /compress 经连接订阅的同款机制；publish 的 owner-loop 线程
++    # 约束在本任务上下文满足）——恢复后 mutate 的冷检查跳过。恢复失败不
++    # 阻断：压缩自身的授权链会给出正式拒绝并走预算路径。
++    from gateway.session_contract import SessionRef
++    try:
++        authority.authorize(actor, SessionRef(authority.profile_id, session_id),
++                            'session:read')
++    except Exception as exc:
++        # 完整 traceback：拒绝发生处的真实调用栈（阶段/行号/真源），
++        # 排查不靠 grep 定位单一 permission_denied 抛点（2026-12-01 教训）。
++        logger.exception("kanban maintenance: pre-compress session restore failed "
++                         "for %s/%s (reason=%s)", profile, route_key,
++                         getattr(exc, 'reason', None) or type(exc).__name__)
++    # 多 profile 复用网关的 profile 运行时 scope（home override+密钥）：压缩
++    # 的模型客户端在 profile 上下文解析——run.py:1803 _async_profile_runtime_scope
++    # 官方入口（handoff watcher 同款；set_hermes_home_override/set_secret_scope
++    # 是 ContextVar，ensure_future/to_thread 均复制 Context）。第五层实测
++    # UnscopedSecretError（multiplex 模式下无 scope 读密钥被拒——
++    # agent/secret_scope.py:121 官方修复路径即包 scope，不放宽全局许可）。
++    # launch profile 的进程默认 scope 已正确，无需包。
++    home = _profile_home_for(runner, profile)
+     try:
+-        await _compress_with_fence(authority, actor, session_id, request_id)
++        if home is not None:
++            from pathlib import Path
++            from gateway.run import _async_profile_runtime_scope
++            async with _async_profile_runtime_scope(Path(home)):
++                await _compress_with_fence(authority, actor, session_id, request_id)
++        else:
++            await _compress_with_fence(authority, actor, session_id, request_id)
+     except Exception as exc:
+         reason = getattr(exc, 'reason', None) or type(exc).__name__
+-        logger.warning("kanban maintenance: compress failed for %s/%s (%s)",
+-                       profile, route_key, reason)
++        # 完整 traceback：拒绝发生处的真实调用栈（真源定位不靠 grep 单点）
++        logger.exception("kanban maintenance: compress failed for %s/%s (reason=%s)",
++                         profile, route_key, reason)
+         await asyncio.to_thread(kpc.release_maintenance, db, profile, route_key,
+                                 token=token, outcome='compress_failed')
+         return
+@@ -296,6 +400,7 @@ async def _compress_with_fence(authority, actor, session_id, request_id):
+     实跑成功的调用；payload ``{'focus': ''}`` 经 ``compress_request`` 的
+     ``set(payload) <= {'focus'}`` 分支解析为默认全压缩。
+     """
++    from hermes_cli.gateway_mutations import compress_payload
+     from gateway.session_persistence import authority_persistence
+     from gateway.session_contract import SessionRef
+     from gateway.session_mutations import mutate_session
+@@ -305,10 +410,16 @@ async def _compress_with_fence(authority, actor, session_id, request_id):
+         row = await asyncio.to_thread(store.sessions.get, session_id)
+         if row is None:
+             raise RuntimeError('session_not_found')
++        # payload 经原生构造器 compress_payload('')；compress 还必须带
++        # expected_generation 栅栏（mutate_runtime_session 对 compress/reset/
++        # rewind/branch/model/delete 要求非 None——persistence/sqlite/authority/
++        # _mutation.py:55；B 组客户端 PreparedMutations.apply 的 fence 同款，
++        # 2026-12-01 隔离轮第四层 invalid_params 根因）
+         params = {'operation': 'compress', 'session_id': session_id,
+                   'request_id': request_id,
+                   'expected_revision': row.runtime_revision,
+-                  'payload': {'focus': ''}}
++                  'expected_generation': row.runtime_generation,
++                  'payload': compress_payload('')}
+         try:
+             return await mutate_session(authority, actor, ref, params)
+         except Exception as exc:
+diff --git a/tests/hermes_cli/test_kanban_maintenance.py b/tests/hermes_cli/test_kanban_maintenance.py
+index 0f6097921e7..1cde06df614 100644
+--- a/tests/hermes_cli/test_kanban_maintenance.py
++++ b/tests/hermes_cli/test_kanban_maintenance.py
+@@ -159,6 +159,7 @@ def test_compress_task_stale_token_release_fails_cleanly(maint_db, monkeypatch):
+ 
+ class _Row:
+     runtime_revision = 7
++    runtime_generation = 2
+ 
+ 
+ def test_compress_with_fence_retries_revision_conflict(monkeypatch):
+@@ -182,7 +183,8 @@ def test_compress_with_fence_retries_revision_conflict(monkeypatch):
+     assert result == {'compressed': True} and len(calls) == 2
+     assert calls[0]['operation'] == 'compress'
+     assert calls[0]['expected_revision'] == 7
+-    assert calls[0]['payload'] == {'focus': ''}
++    # payload 经原生 compress_payload('')：空参数=全压缩，focus 键缺省
++    assert calls[0]['payload'] == {}
+ 
+ 
+ def test_compress_with_fence_gives_up_after_attempts(monkeypatch):
+@@ -220,6 +222,74 @@ class _LaunchRegistry:
+         return None
+ 
+ 
++def test_resolve_route_session_direct_persistence(monkeypatch):
++    """prescan 的 title→id 走持久层只读解析（不触发授权/恢复链；无路由→None）。"""
++    class _Row:
++        def __init__(self, sid):
++            self.session_id = sid
++
++    class _Sessions:
++        def resolve_by_title(self, name):
++            return 'local-aaa' if name == 'fx:big-route' else None
++
++        def get(self, sid):
++            return _Row(sid) if sid == 'local-aaa' else None
++
++    class _Lineage:
++        def tip(self, sid):
++            return sid
++
++    class _Store:
++        sessions = _Sessions()
++        lineage = _Lineage()
++
++    monkeypatch.setattr('gateway.session_persistence.authority_persistence',
++                        lambda authority: _Store())
++    fx = _FakeAuthority()
++    ref = km._resolve_route_session(fx, 'fx:big-route')
++    assert ref is not None and ref.session_id == 'local-aaa'
++    assert ref.profile_id == fx.profile_id
++    assert km._resolve_route_session(fx, 'missing-route') is None
++
++
++def test_authorize_local_owner_operator_gate(monkeypatch):
++    """authorize 尾部 LOCAL 会话 owner/operator 门（维护 actor 真实根因回归）。
++
++    用真实 ``SessionAuthority.authorize`` 方法 + LIVE LOCAL 会话：非 owner
++    subject（kanban-maintenance）无 operator → permission_denied；加
++    session:operator → 放行。冷恢复后的授权门语义由隔离网关复验覆盖。
++    """
++    import types
++    import pytest
++    from gateway.session_authority import SessionAuthority
++    from gateway.session_contract import SessionActor, SessionRef
++    from gateway.config import Platform
++
++    class _Source:
++        platform = Platform.LOCAL
++        user_id = 'uid:501'
++
++    class _Live:
++        source = _Source()
++
++    fake = types.SimpleNamespace(profile_id='fx-home',
++                                 sessions={'local-x': _Live()})
++    monkeypatch.setattr('gateway.session_authorities.require_serving',
++                        lambda self: None)
++    ref = SessionRef('fx-home', 'local-x')
++
++    base = {'session:control', 'session:read'}
++    actor_no_op = SessionActor('kanban-maintenance', 'fx-home',
++                               frozenset(base), 't-maint')
++    with pytest.raises(Exception) as ei:
++        SessionAuthority.authorize(fake, actor_no_op, ref, 'session:read')
++    assert getattr(ei.value, 'reason', None) == 'permission_denied'
++
++    actor_op = SessionActor('kanban-maintenance', 'fx-home',
++                            frozenset(base | {'session:operator'}), 't-maint')
++    assert SessionAuthority.authorize(fake, actor_op, ref, 'session:read') is None
++
++
+ def test_authority_for_profile_launch_fallback(monkeypatch):
+     """launch authority（profile_name=None）：profile_matches_home 兜底（单 profile 自启网关不漏检）。"""
+     launch = _FakeAuthority()
+-- 
+2.54.0 (Apple Git-157)
+

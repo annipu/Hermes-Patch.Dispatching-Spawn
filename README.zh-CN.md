@@ -6,7 +6,7 @@
 
 - 上游基线：[NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) `v0.23.4` @ `8fc037444731`（见 `patches/manifest.json`）
 - 形态：纯源码补丁（`git am` 应用），不引入第二个插件开关
-- 状态：**v0.1.3**——路由卡新建的持久会话改用 assignee profile 的稳定工作目录（其配置的 `terminal.cwd`，解析不出即拒绝）而非当卡短命 scratch 工作区，会话因此在卡的 scratch 清理后仍可人工续聊（v0.1.2 修复无头卡受理崩溃；v0.1.1 修复预留域路径分裂）；50 项单元/集成测试通过；已在干净隔离验收机端到端验证——新具名会话的 cwd 与卡工作区分离、后续同名卡复用同一会话、卡 scratch 删除后真实人工轮次继续可用。设计文档 §9 矩阵剩余项见[已知限制](#已知限制-v013)
+- 状态：**v0.1.4**——新增认领前预压缩维护层：owner 侧 watcher 在派发前按真实投影字节（帧/日志/回执三层，非 token 估算）预检路由会话，超限会话经原生 `session.mutate(compress)` 通道压缩，期间卡保持 `ready`（不 claim、不烧执行预算）；维护连续失败 3 次将卡置 `blocked` 并落 `maintenance_required` 事件——维护预算与任务失败预算独立。82 项单元/集成测试通过；完整因果链已在隔离多 profile 网关端到端验证（mock 模型——真实模型压缩质量不在覆盖内）。v0.1.3 使具名会话获得稳定 cwd（v0.1.2 修复无头卡受理崩溃；v0.1.1 修复预留域路径分裂）；剩余项见[已知限制](#已知限制-v014)
 
 ## 用法
 
@@ -70,11 +70,15 @@ python3 -m pytest tests/hermes_cli/test_kanban_session_route.py tests/hermes_cli
               └─ 冲突 → 保持 ready + skip 事件             └─ 冻结绑定到 run
 ```
 
+- **维护门（v0.1.4）**：派发前 owner 侧 watcher 直读会话存储的投影字节（不经 worker RPC——8 MB 帧上限会在预检自身重现），超限会话在多 profile 密钥 scope 内经原生 mutate 通道压缩，门（routes 库的 `maintenance_reservations` 行）持卡 `ready`；压缩达标复检释放后下个 tick 正常派发，持续失败（3 次）置 `blocked` 落 `maintenance_required` 事件——维护预算不烧任务失败预算
 - **历史共享、控制逐次绑定**：需求/讨论/结果留在持久会话；卡 ID、run、claim_lock、工具与预算按本次执行注入（冻结到 `task_runs.metadata`），任务结束不留控制权残留，人工续聊不受影响
 - **重试幂等**：同一 attempt 重连沿用冻结的会话 ID；冻结会话消失时停下告警（不自动迁移，防重复执行副作用）
 - 详细设计：`docs/DESIGN.md`
 
-## 已知限制 v0.1.3
+## 已知限制 v0.1.4
+
+- **v0.1.4 新增（认领前预压缩）**：网关配置 `kanban.precompression` 默认开启（设 `false` 停用）。扫描异常按退避窗口持路（本 tick fail-closed）。已知缺口：routes 库在维护读与预留写之间故障的窄窗口内，派发退化为 v0.1.4 前的有界行为（worker 在超限会话上失败、任务自身失败预算生效）——一般情形下读失败预留写同样失败，卡保持 `ready`。
+- **验证边界（v0.1.4）**：在隔离多 profile 网关以 **mock 模型**端到端验证——超限检测 → 门跳过 → 原生压缩 → 复检达标 → 释放 → 下 tick 派发 → `done` 且 `consecutive_failures=0`、不新建会话、路由绑定不变、模型流量落在卡的时间窗口内。压缩通过原生授权链；验收轮以真实异常栈逐层驱动了五道独立门（解析路径、LOCAL owner/operator 门、冷历史授权、payload/`expected_generation` 契约、多 profile 密钥 scope），但 payload 采用原生构造器而非逐字段独立证明，**真实模型压缩质量不在覆盖内**。负向路径（维护三次失败 → `blocked`+`maintenance_required`、任务零失败）以真实板事件验证。未执行：压缩后残余超限、活跃网关重启下的租约过期回收、崩溃恢复、与会话名解析的受理路径等价性。
 
 - **v0.1.3 修复**：路由卡新建的具名会话不再把当卡短命 scratch 工作区当作持久 cwd——该目录在卡完成时被清理，人工续聊轮次曾因此被 `workspace_unavailable` 拒绝。稳定 cwd 取 assignee profile 配置的 `terminal.cwd`，经框架的具名 profile 工作区解析器（`_profile_workspace_cwd`）解析；解析不出即受理拒绝（`session_route_workspace_unresolved`），不猜任何目录。既有同名会话的复用不受影响（只读，绝不改写）；无头卡保持原生行为。
 - **路由要求具名 profile 配置有效 `terminal.cwd`**：`_profile_workspace_cwd` 按设计排除 `default` profile——分派给 `default` 的 `Session:` 卡在需要新建会话时被受理拒绝；既有同名会话仍可复用（复用分支先于解析器执行）。新建分支上 `terminal.cwd` 未配置或指向不存在目录的 profile 同样被拒，目录日后被删会拒绝下一次新建——既有同名会话仍可复用（复用不重新解析 cwd）。注意「目录存在」不等于长期稳定：本补丁不检测 `terminal.cwd` 本身位于 scratch 内的情形，也不防止目录日后被删除。

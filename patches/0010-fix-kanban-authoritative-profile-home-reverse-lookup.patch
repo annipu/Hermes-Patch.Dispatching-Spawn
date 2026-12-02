@@ -1,0 +1,100 @@
+From a4e64937e723b8f3bb964da27c8943d5f6385d22 Mon Sep 17 00:00:00 2001
+From: Panda Zhang <panda@Pandas-Mac-mini.local>
+Date: Wed, 2 Dec 2026 08:33:35 +0800
+Subject: [PATCH 4/4] fix(kanban): authoritative profile-home reverse lookup
+ for the maintenance secret scope
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+registry._by_key keys are hermes_home_key(home) — the normalized home path — so matching by the proven profile_name(authority) call returns the true served home for any topology (named launch, nested homes) instead of deriving launch.profile_id + profiles/<name>. 82 tests green (no-pipe exit codes).
+---
+ gateway/kanban_maintenance.py               | 32 ++++++++++-----------
+ tests/hermes_cli/test_kanban_maintenance.py | 22 ++++++++++++++
+ 2 files changed, 38 insertions(+), 16 deletions(-)
+
+diff --git a/gateway/kanban_maintenance.py b/gateway/kanban_maintenance.py
+index 73976629212..9913c847100 100644
+--- a/gateway/kanban_maintenance.py
++++ b/gateway/kanban_maintenance.py
+@@ -297,28 +297,28 @@ async def maintenance_prescan(runner) -> None:
+ 
+ 
+ def _profile_home_for(runner, profile):
+-    """profile 名 → 该 profile 的 home 路径（经 registry 公开契约试探验证）。
+-
+-    多 profile 复用网关按 ``<launch home>/profiles/<name>`` 目录约定服务次要
+-    profile（session_authorities.py:185 注释：``profiles/<name>``）。root 取
+-    registry.launch 的 profile_id（launch home 路径——_authority_for_profile
+-    兜底同源）——纯字符串构造路径，不 import gateway.run、不读 manifest
+-    （测试 home_io_guard 拦真实 home 的文件 I/O——2026-12-01 实测教训：
+-    import 语句在 try 外裸抛）。候选经 registry 的 ``__contains__``
+-    （= for_home(home) 非 None）验证——只用公开契约。launch profile
+-    （root 自身）不在候选内：其进程默认 scope 已正确，调用方跳过包装。
++    """profile 名 → home 路径（registry 权威反查）。
++
++    ``registry._by_key`` 的键即 ``hermes_home_key(home)``——home 的规范化
++    路径（hermes_constants.py:225 "resolved value"）。以
++    ``_authority_for_profile`` 同款且经隔离验收实证的
++    ``profile_name(authority)`` 匹配后直接返回键——不猜
++    ``launch.profile_id + profiles/<name>`` 推导（named launch、嵌套 home
++    等拓扑均由键本身覆盖）。防御性 getattr：属性缺失/异常 → None
++    （launch profile 的进程默认 scope 已正确，调用方跳过包装）。
+     """
+-    from pathlib import Path
+     registry = getattr(runner, 'session_authorities', None)
+     if registry is None:
+         return None
+-    launch = getattr(registry, 'launch', None)
+-    if launch is None:
++    by_key = getattr(registry, '_by_key', None)
++    if not by_key:
+         return None
+     try:
+-        cand = Path(str(launch.profile_id)) / 'profiles' / str(profile)
+-        if cand in registry:
+-            return str(cand)
++        for key, authority in by_key.items():
++            if authority is None:
++                continue
++            if registry.profile_name(authority) == profile:
++                return str(key)
+     except Exception:
+         return None
+     return None
+diff --git a/tests/hermes_cli/test_kanban_maintenance.py b/tests/hermes_cli/test_kanban_maintenance.py
+index 1cde06df614..93e1032a357 100644
+--- a/tests/hermes_cli/test_kanban_maintenance.py
++++ b/tests/hermes_cli/test_kanban_maintenance.py
+@@ -290,6 +290,28 @@ def test_authorize_local_owner_operator_gate(monkeypatch):
+     assert SessionAuthority.authorize(fake, actor_op, ref, 'session:read') is None
+ 
+ 
++def test_profile_home_for_by_key_reverse():
++    """_by_key 键（规范化 home 路径）权威反查；无匹配/无 registry → None。"""
++    import types
++    fx = _FakeAuthority()
++
++    class _Reg:
++        def __init__(self):
++            self._by_key = {'/root/profiles/fx': fx, '/root': _FakeAuthority()}
++
++        def __iter__(self):
++            return iter(self._by_key.values())
++
++        def profile_name(self, authority):
++            return 'fx' if authority is fx else 'default'
++
++    runner = types.SimpleNamespace(session_authorities=_Reg())
++    assert km._profile_home_for(runner, 'fx') == '/root/profiles/fx'
++    assert km._profile_home_for(runner, 'nobody') is None
++    assert km._profile_home_for(
++        types.SimpleNamespace(session_authorities=None), 'fx') is None
++
++
+ def test_authority_for_profile_launch_fallback(monkeypatch):
+     """launch authority（profile_name=None）：profile_matches_home 兜底（单 profile 自启网关不漏检）。"""
+     launch = _FakeAuthority()
+-- 
+2.54.0 (Apple Git-157)
+

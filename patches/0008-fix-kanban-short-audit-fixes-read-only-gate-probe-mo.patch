@@ -1,0 +1,252 @@
+From 4a765c25a209248f2ac762fa39c685f2235fdf64 Mon Sep 17 00:00:00 2001
+From: Panda Zhang <panda@Pandas-Mac-mini.local>
+Date: Tue, 1 Dec 2026 21:20:50 +0800
+Subject: [PATCH 2/4] =?UTF-8?q?fix(kanban):=20short-audit=20fixes=20?=
+ =?UTF-8?q?=E2=80=94=20read-only=20gate=20probe=20(mode=3Dro,=20zero=20sch?=
+ =?UTF-8?q?ema=20writes=20on=20legacy=20routes=20db),=20request=5Fid=20con?=
+ =?UTF-8?q?tract=20(failure=20mints=20new=20id,=20expiry=20reclaim=20keeps?=
+ =?UTF-8?q?=20exact-retry=20id),=20maintenance=5Frequired=20event=20txn=20?=
+ =?UTF-8?q?commit,=20ready-only=20marking,=20launch=20authority=20fallback?=
+ =?UTF-8?q?,=20session:read=20on=20maintenance=20actor?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ gateway/kanban_maintenance.py               | 38 +++++++++----
+ hermes_cli/kanban_precompress.py            | 24 ++++++---
+ tests/hermes_cli/test_kanban_maintenance.py | 59 +++++++++++++++++++++
+ tests/hermes_cli/test_kanban_precompress.py | 38 +++++++++++++
+ 4 files changed, 144 insertions(+), 15 deletions(-)
+
+diff --git a/gateway/kanban_maintenance.py b/gateway/kanban_maintenance.py
+index b02eb27f1f6..fc9ccaa28cc 100644
+--- a/gateway/kanban_maintenance.py
++++ b/gateway/kanban_maintenance.py
+@@ -45,14 +45,17 @@ def _actor_for(authority, route_key):
+     """维护系统身份（api_server_authority_runs 的 SessionActor 构造同款模式）。"""
+     from gateway.session_contract import SessionActor
+     return SessionActor(_MAINTE_SUBJECT, authority.profile_id,
+-                        frozenset({'session:control'}),
++                        frozenset({'session:control', 'session:read'}),
+                         f'{_MAINTE_SUBJECT}:{route_key}')
+ 
+ 
+ def _authority_for_profile(runner, profile):
+-    """注册表按 profile 名解析 authority；launch profile（name=None）不参与。
++    """注册表按 profile 名解析 authority；launch authority 经 profile_matches_home 兜底。
+ 
+-    本网关不服务的 profile（多网关/隔离环境）→ None，prescan 跳过该路由。
++    launch authority 的 profile_name 为 None（其适配器挂 runner.adapters），单
++    profile 自启网关（成员 profile 即 launch）按名匹配不到——用
++    profile_matches_home 对 launch home 兜底，不再漏检。本网关不服务的
++    profile（多网关/隔离环境）→ None，prescan 跳过该路由。
+     """
+     registry = getattr(runner, 'session_authorities', None)
+     if registry is None:
+@@ -63,6 +66,15 @@ def _authority_for_profile(runner, profile):
+                 return authority
+         except Exception:
+             continue
++    launch = getattr(registry, 'launch', None)
++    if launch is not None:
++        from pathlib import Path
++        from hermes_cli.profiles import profile_matches_home
++        try:
++            if profile_matches_home(profile, Path(str(launch.profile_id))):
++                return launch
++        except Exception:
++            return None
+     return None
+ 
+ 
+@@ -134,14 +146,22 @@ def _mark_maintenance_required(task_ids, row):
+         for tid in task_ids:
+             try:
+                 task = kb.get_task(conn, tid)
+-                if task is None or task.status == 'blocked':
++                # 只标记 ready 卡：已 blocked 幂等跳过；running（租约窗口内被
++                # claim、有 live run）不标记——由该次 run 自行结算，下一 tick
++                # 行仍 exhausted 会再标记。
++                if task is None or task.status != 'ready':
+                     continue
+                 kb.block_task(conn, tid, reason='maintenance_required')
+-                kb._append_event(conn, tid, 'maintenance_required', {
+-                    'reason': row.get('last_reason') or 'budget_exhausted',
+-                    'state': row.get('state'),
+-                    'attempt_count': row.get('attempt_count'),
+-                })
++                # _append_event 在调用者事务内插入（kanban_db:1846 契约）——
++                # 事件补 write_txn 提交；与 block_task 各自一个事务，间隙崩溃
++                # 留下 blocked-无事件卡（可接受：无类型 blocked 不会被
++                # recompute_ready 提升，恢复走人工）。
++                with kb.write_txn(conn):
++                    kb._append_event(conn, tid, 'maintenance_required', {
++                        'reason': row.get('last_reason') or 'budget_exhausted',
++                        'state': row.get('state'),
++                        'attempt_count': row.get('attempt_count'),
++                    })
+             except Exception:
+                 logger.warning("kanban maintenance: mark maintenance_required "
+                                "failed for %s", tid, exc_info=True)
+diff --git a/hermes_cli/kanban_precompress.py b/hermes_cli/kanban_precompress.py
+index 61e20c5a2bd..138a743a0b2 100644
+--- a/hermes_cli/kanban_precompress.py
++++ b/hermes_cli/kanban_precompress.py
+@@ -179,11 +179,18 @@ def maintenance_held(db, profile: str, route_key: str) -> Optional[dict]:
+     if not Path(db).exists():
+         return None  # 无 routes 库文件 → 不可能有维护预留；读路径不建库（dry-run 纯读）
+     now = time.time()
+-    conn = _connect(db)
++    # 只读连接（mode=ro）：旧版 routes 库（只有 route_reservations 表）不会被
++    # 读路径建出 maintenance 表——dry-run/门查询零 schema 写入；缺表 → None。
++    conn = sqlite3.connect(f'file:{Path(db)}?mode=ro', uri=True,
++                           timeout=_BUSY_TIMEOUT_SECONDS)
++    conn.row_factory = sqlite3.Row
+     try:
+-        row = conn.execute('SELECT * FROM maintenance_reservations '
+-                           'WHERE profile=? AND route_key=?',
+-                           (profile, route_key)).fetchone()
++        try:
++            row = conn.execute('SELECT * FROM maintenance_reservations '
++                               'WHERE profile=? AND route_key=?',
++                               (profile, route_key)).fetchone()
++        except sqlite3.OperationalError:
++            return None
+     finally:
+         conn.close()
+     if row is None:
+@@ -286,10 +293,15 @@ def release_maintenance(db, profile: str, route_key: str, *, token, outcome: str
+                 conn.execute('DELETE FROM maintenance_reservations '
+                              'WHERE profile=? AND route_key=?', (profile, route_key))
+                 return True
++            # 失败/仍超限=压缩确定已结束：换新 request_id 让下一周期真正再压
++            # （同 id+重读 revision 的重放会被 native receipt 按请求摘要判为
++            # exact-retry 而只回放旧回执）。对照：租约过期回收（结果未知）在
++            # try_acquire 中保持原 request_id——那才是 exact-retry 幂等场景。
+             conn.execute('UPDATE maintenance_reservations SET state=?, last_reason=?, '
+-                         'next_attempt_at=?, updated_at=? WHERE profile=? AND route_key=?',
++                         'next_attempt_at=?, updated_at=?, request_id=? '
++                         'WHERE profile=? AND route_key=?',
+                          ('cooldown', outcome, now + MAINTENANCE_BACKOFF_SECONDS,
+-                          now, profile, route_key))
++                          now, uuid.uuid4().hex, profile, route_key))
+             return True
+     finally:
+         conn.close()
+diff --git a/tests/hermes_cli/test_kanban_maintenance.py b/tests/hermes_cli/test_kanban_maintenance.py
+index e9da8d4f229..0f6097921e7 100644
+--- a/tests/hermes_cli/test_kanban_maintenance.py
++++ b/tests/hermes_cli/test_kanban_maintenance.py
+@@ -200,3 +200,62 @@ def test_compress_with_fence_gives_up_after_attempts(monkeypatch):
+     fx = _FakeAuthority()
+     with pytest.raises(Exception):
+         _run(km._compress_with_fence(fx, object(), 's-1', 'req-1'))
++
++
++def test_actor_capabilities_include_read():
++    """resolve_titled_session 只返回 actor 可读的会话——维护身份需含 session:read。"""
++    actor = km._actor_for(_FakeAuthority(), 'route-1')
++    assert 'session:control' in actor.capabilities
++    assert 'session:read' in actor.capabilities
++
++
++class _LaunchRegistry:
++    def __init__(self, launch):
++        self.launch = launch
++
++    def __iter__(self):
++        return iter(())
++
++    def profile_name(self, authority):
++        return None
++
++
++def test_authority_for_profile_launch_fallback(monkeypatch):
++    """launch authority（profile_name=None）：profile_matches_home 兜底（单 profile 自启网关不漏检）。"""
++    launch = _FakeAuthority()
++    launch.profile_id = '/fake/profiles/fx'
++    monkeypatch.setattr('hermes_cli.profiles.profile_matches_home',
++                        lambda name, home: name == 'fx')
++    runner = _FakeRunner(_LaunchRegistry(launch))
++    assert km._authority_for_profile(runner, 'fx') is launch
++    assert km._authority_for_profile(runner, 'other') is None
++
++
++def test_mark_maintenance_required_blocks_and_persists_event(tmp_path, monkeypatch):
++    """exhausted 终态：卡置 blocked + maintenance_required 事件持久化（write_txn 提交）。"""
++    from pathlib import Path as _P
++    home = tmp_path / '.hermes'
++    home.mkdir()
++    monkeypatch.setenv('HERMES_HOME', str(home))
++    monkeypatch.setattr(_P, 'home', lambda: tmp_path)
++    monkeypatch.setenv('HERMES_KANBAN_ROUTES_DB', str(tmp_path / 'kanban-routes.db'))
++    from hermes_cli import kanban_db as kb2
++    from hermes_cli import kanban_db_connect as kbc2
++    from hermes_cli import profiles as _profiles
++    monkeypatch.setattr(_profiles, 'profile_exists', lambda name: True)
++    kb2.init_db()
++    with kbc2.connect() as conn:
++        tid = kb2.create_task(conn, title='demo', assignee='ruby',
++                              body='Session: stuck\n\nwork')
++    row = {'state': 'exhausted', 'last_reason': 'still_over_limit', 'attempt_count': 3}
++    km._mark_maintenance_required([tid], row)
++    with kbc2.connect() as conn:
++        task = kb2.get_task(conn, tid)
++        events = [(e.kind, e.payload) for e in kb2.list_events(conn, tid)]
++    assert task.status == 'blocked'
++    payload = next(p for k, p in events if k == 'maintenance_required')
++    assert payload['reason'] == 'still_over_limit' and payload['attempt_count'] == 3
++    km._mark_maintenance_required([tid], row)  # 幂等：不重复
++    with kbc2.connect() as conn:
++        kinds = [e.kind for e in kb2.list_events(conn, tid)]
++    assert kinds.count('maintenance_required') == 1
+diff --git a/tests/hermes_cli/test_kanban_precompress.py b/tests/hermes_cli/test_kanban_precompress.py
+index 380ccab6035..f81e8e12c6a 100644
+--- a/tests/hermes_cli/test_kanban_precompress.py
++++ b/tests/hermes_cli/test_kanban_precompress.py
+@@ -219,3 +219,41 @@ def test_clear_maintenance_recovery_path(maint_db):
+     assert clear_maintenance(maint_db, 'fx', ROUTE) is True
+     assert maintenance_held(maint_db, 'fx', ROUTE) is None
+     assert clear_maintenance(maint_db, 'fx', ROUTE) is False  # 无行 → False
++
++
++def test_maintenance_held_missing_table_is_not_held(tmp_path):
++    """旧版 routes 库（无 maintenance 表）：读路径零 schema 写入（mode=ro）。"""
++    path = str(tmp_path / 'routes-legacy.db')
++    conn = sqlite3.connect(path)
++    conn.execute('CREATE TABLE route_reservations (x TEXT)')  # 旧版 v0.1.3 形态
++    conn.commit()
++    conn.close()
++    assert maintenance_held(path, 'fx', ROUTE) is None
++    conn = sqlite3.connect(path)
++    tables = {r[0] for r in conn.execute(
++        "SELECT name FROM sqlite_master WHERE type='table'")}
++    conn.close()
++    assert 'maintenance_reservations' not in tables
++
++
++def test_release_failure_mints_new_request_id(maint_db):
++    """request_id 契约：失败结束 → 下周期新 id 真正再压；租约过期（结果未知）→ 原 id exact-retry。"""
++    token, row = try_acquire_maintenance(maint_db, 'fx', ROUTE, session_id='s1', task_id='t1')
++    assert token and row['request_id']
++    assert release_maintenance(maint_db, 'fx', ROUTE, token=token,
++                               outcome='compress_failed') is True
++    conn = sqlite3.connect(maint_db)
++    conn.execute("UPDATE maintenance_reservations SET next_attempt_at = 0 "
++                 "WHERE profile='fx' AND route_key=?", (ROUTE,))
++    conn.commit()
++    conn.close()
++    token2, row2 = try_acquire_maintenance(maint_db, 'fx', ROUTE, session_id='s1', task_id='t1')
++    assert token2 and row2['request_id'] != row['request_id']  # 确定结束 → 新周期
++    # 过期回收（结果未知）：running 行置过期后重取 → request_id 保持（exact-retry）
++    conn = sqlite3.connect(maint_db)
++    conn.execute("UPDATE maintenance_reservations SET expires_at = 0 "
++                 "WHERE profile='fx' AND route_key=?", (ROUTE,))
++    conn.commit()
++    conn.close()
++    token4, row4 = try_acquire_maintenance(maint_db, 'fx', ROUTE, session_id='s1', task_id='t1')
++    assert token4 and row4['request_id'] == row2['request_id']  # 过期回收 → 原 id
+-- 
+2.54.0 (Apple Git-157)
+

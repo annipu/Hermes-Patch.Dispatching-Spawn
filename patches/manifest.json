@@ -1,6 +1,6 @@
 {
   "name": "Hermes-Patch.Dispatching-Spawn",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Persistent named-session routing for Hermes Kanban cards",
   "upstream": {
     "repo": "NousResearch/hermes-agent",
@@ -13,7 +13,11 @@
     "patches/0003-feat-kanban-owner-admission-routes-named-session-car.patch",
     "patches/0004-fix-kanban-resolve-the-routes-domain-from-the-shared.patch",
     "patches/0005-fix-kanban-headless-cards-must-keep-stock-admission-.patch",
-    "patches/0006-fix-kanban-durable-named-sessions-take-the-assignee-.patch"
+    "patches/0006-fix-kanban-durable-named-sessions-take-the-assignee-.patch",
+    "patches/0007-feat-kanban-pre-claim-maintenance-pre-compression-fo.patch",
+    "patches/0008-fix-kanban-short-audit-fixes-read-only-gate-probe-mo.patch",
+    "patches/0009-fix-kanban-five-layer-authorization-contract-fixes-f.patch",
+    "patches/0010-fix-kanban-authoritative-profile-home-reverse-lookup.patch"
   ],
   "files": [
     {
@@ -26,7 +30,7 @@
       "path": "hermes_cli/kanban_db_dispatch.py",
       "status": "modified",
       "sha256_before": "d85172a0351687c2fb2b634deadd12b651e459e54ef0849cb5faa5867aed5eec",
-      "sha256_after": "1a9f560a3cedd06a3857895d413c02f265d306be52f8ac807688bb008d063dcd"
+      "sha256_after": "74d0f3a03e4f3e8aff41dac9585554f76f39179cd6dcafb1844dad0ffaaa6a64"
     },
     {
       "path": "gateway/session_kanban.py",
@@ -63,6 +67,42 @@
       "status": "new",
       "sha256_before": null,
       "sha256_after": "f6339dc6d28e453124eb6fd822a854144e9d2edddcf40d6591ede3606b1c7dee"
+    },
+    {
+      "path": "hermes_cli/kanban_precompress.py",
+      "status": "new",
+      "sha256_before": null,
+      "sha256_after": "675672832b2c9d5209e72cb378bba1ac93d37c19063ac71e56637257072573df"
+    },
+    {
+      "path": "gateway/kanban_maintenance.py",
+      "status": "new",
+      "sha256_before": null,
+      "sha256_after": "5bf036064a80c68f48b07a72bedee194c488787c58ac7e1f507dad30d4711379"
+    },
+    {
+      "path": "gateway/kanban_watchers.py",
+      "status": "modified",
+      "sha256_before": "72136d069a558ebfed19a795c168b66590c5926e7535f446c04edebd70bc1915",
+      "sha256_after": "ddcf0e707569ff420b8add5c6c664897ee005937cf5ecaec4f783028ec0771c9"
+    },
+    {
+      "path": "tests/hermes_cli/test_kanban_precompress.py",
+      "status": "new",
+      "sha256_before": null,
+      "sha256_after": "553d1fad3974409a740abf67695586b1889ed571c01331216b1e7fbc00faabe2"
+    },
+    {
+      "path": "tests/hermes_cli/test_kanban_dispatch_precompress.py",
+      "status": "new",
+      "sha256_before": null,
+      "sha256_after": "502c31ffd1b7829d42896629402a9d8f425484fe7ebacded3e6d2df3aad93385"
+    },
+    {
+      "path": "tests/hermes_cli/test_kanban_maintenance.py",
+      "status": "new",
+      "sha256_before": null,
+      "sha256_after": "13924fe68087d96be6a6725cc43397e37f6dca347e1f789ab2c8397379f38254"
     }
   ]
 }

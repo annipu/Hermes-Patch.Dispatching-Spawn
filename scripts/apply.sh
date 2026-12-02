@@ -12,7 +12,8 @@ HERMES_ROOT="${1:-$HOME/.hermes/hermes-agent}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 BASE_COMMIT="8fc0374447313e276f6b9a2764bfc750190c966a"
 TARGET_FILES="hermes_cli/kanban_db_dispatch.py hermes_cli/kanban_session_route.py \
-gateway/session_kanban.py gateway/session_managed_worker.py gateway/session_ingress.py"
+hermes_cli/kanban_precompress.py gateway/session_kanban.py gateway/session_managed_worker.py \
+gateway/session_ingress.py gateway/kanban_watchers.py gateway/kanban_maintenance.py"
 
 if [ ! -d "$HERMES_ROOT/.git" ]; then
   echo "ERROR: $HERMES_ROOT is not a git checkout of Hermes" >&2

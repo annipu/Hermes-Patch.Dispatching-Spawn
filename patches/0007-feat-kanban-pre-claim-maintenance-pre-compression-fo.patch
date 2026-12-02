@@ -1,0 +1,1299 @@
+From b8d4e05f15f70e36b7c70163470afb4734bff742 Mon Sep 17 00:00:00 2001
+From: Panda Zhang <panda@Pandas-Mac-mini.local>
+Date: Tue, 1 Dec 2026 19:27:09 +0800
+Subject: [PATCH 1/4] feat(kanban): pre-claim maintenance pre-compression for
+ over-limit routed sessions
+
+Dispatcher gate + owner-side coordinator (v0.1.4):
+- three-layer capacity estimates (ws frame 8MB UTF-8 / journal 4MB ensure_ascii / receipt 4MB default dumps) from the owner-side read_conversation projection, explicit conservative margins, honest current-projection scope
+- maintenance_reservations (routes domain): single-flight per logical route, request_id stable across lease reclaim (exact-retry idempotence), token CAS finish, budget with backoff, exhausted terminal (blocked + maintenance_required event; manual /compress + unblock recovery)
+- session_route_card gate: held route skips the claim entirely (card stays ready, unbilled, no attempt burn)
+- kanban_watchers owner-loop prescan (kanban.precompression, default on) schedules the bounded compress through the native mutate_session coordinator (claim_gate / revision fence / receipts preserved)
+- tests: 24 new (encoding forms/amplification/verdict flips/reservation lifecycle incl. expiry-reclaim and budget/gate integration/maintenance outcomes/stale-token CAS/fence retry); baseline 50 kept green (74 total)
+---
+ gateway/kanban_maintenance.py                 | 300 ++++++++++++++++
+ gateway/kanban_watchers.py                    |  11 +
+ hermes_cli/kanban_db_dispatch.py              |  27 ++
+ hermes_cli/kanban_precompress.py              | 328 ++++++++++++++++++
+ .../test_kanban_dispatch_precompress.py       | 121 +++++++
+ tests/hermes_cli/test_kanban_maintenance.py   | 202 +++++++++++
+ tests/hermes_cli/test_kanban_precompress.py   | 221 ++++++++++++
+ 7 files changed, 1210 insertions(+)
+ create mode 100644 gateway/kanban_maintenance.py
+ create mode 100644 hermes_cli/kanban_precompress.py
+ create mode 100644 tests/hermes_cli/test_kanban_dispatch_precompress.py
+ create mode 100644 tests/hermes_cli/test_kanban_maintenance.py
+ create mode 100644 tests/hermes_cli/test_kanban_precompress.py
+
+diff --git a/gateway/kanban_maintenance.py b/gateway/kanban_maintenance.py
+new file mode 100644
+index 00000000000..b02eb27f1f6
+--- /dev/null
++++ b/gateway/kanban_maintenance.py
+@@ -0,0 +1,300 @@
++"""Owner 侧预压缩协调器（Dispatching-Spawn v0.1.4 内部适配层）。
++
++prescan 在 owner loop 上：扫描 ready 路由卡（默认板）→ ``resolve_titled_session``
++解析 → ``read_conversation`` 只读容量估算（经 to_thread off-loop）→ 超限登记
++维护预留（认领前，卡保持 ready 不烧预算）→ 受限后台任务经原生
++``mutate_session(compress)`` 压缩 → 成功复检释放（下 tick 正常派发，B4 形态）。
++
++原生复用（不自行复制压缩链）：
++
++- ``mutate_session`` 的 claim_gate／revision-generation 栅栏／receipt／
++  post-compaction hooks 全保留；
++- ``SessionActor`` 系统身份（api_server_authority_runs 的内部服务构造同款）；
++- ``resolve_titled_session`` 名字解析（session_kanban 受理同款，missing_ok）；
++- ``authority_persistence().messages.read_conversation`` 会话读（/compress 同款）。
++
++诚实边界（详见 hermes_cli.kanban_precompress 模块文档）：
++
++- 容量估算 = 当前投影精确字节 + 保守边界，非未来保证；TOCTOU 残余由现行
++  fence-gated 行为兜底；
++- 冷历史会话若 ``authorize_history`` 拒绝内部服务身份 → 压缩失败走预算路径
++  （不绕过授权）；预算耗尽 → exhausted → 卡置 blocked + maintenance_required
++  原因事件（无类型停放，断路器同款；人工 /compress + unblock 恢复——生产 ⑦ 卡
++  恢复同款路径）。exhausted 行的 TTL 恢复只作用于「行」（新卡/人工 unblock 后
++  的新周期），不自动解锁已置 blocked 的卡。
++
++线程与所有权边界：dispatcher（线程）只读预留做门跳过；本模块全部在 owner loop
++（重读经 ``asyncio.to_thread``；压缩任务 ``asyncio.create_task`` 不阻塞 tick；
++租约超时不主动释放——mutation 经 shield 继续跑，行自然过期由
++``try_acquire`` 回收，request_id exact-retry 幂等防重复摘要）。
++"""
++from __future__ import annotations
++
++import asyncio
++import logging
++import time
++
++logger = logging.getLogger(__name__)
++
++_MAINTE_SUBJECT = 'kanban-maintenance'
++_FENCE_ATTEMPTS = 3
++_EXHAUSTED_RECHECK_SECONDS = 60.0
++
++
++def _actor_for(authority, route_key):
++    """维护系统身份（api_server_authority_runs 的 SessionActor 构造同款模式）。"""
++    from gateway.session_contract import SessionActor
++    return SessionActor(_MAINTE_SUBJECT, authority.profile_id,
++                        frozenset({'session:control'}),
++                        f'{_MAINTE_SUBJECT}:{route_key}')
++
++
++def _authority_for_profile(runner, profile):
++    """注册表按 profile 名解析 authority；launch profile（name=None）不参与。
++
++    本网关不服务的 profile（多网关/隔离环境）→ None，prescan 跳过该路由。
++    """
++    registry = getattr(runner, 'session_authorities', None)
++    if registry is None:
++        return None
++    for authority in registry:
++        try:
++            if registry.profile_name(authority) == profile:
++                return authority
++        except Exception:
++            continue
++    return None
++
++
++def _handoff_projection(messages):
++    """HANDOFF 字段投影（agent/runtime_session_compression._handoff_rows 同款字段表）。"""
++    from persistence.workers.vocabulary import HANDOFF_MESSAGE_FIELDS
++    return [{k: v for k, v in m.items() if k in HANDOFF_MESSAGE_FIELDS}
++            if isinstance(m, dict) else m for m in messages]
++
++
++def _session_capacity(authority, session_id):
++    """只读三层容量估算（同步；在 owner loop 外经 ``asyncio.to_thread`` 调用）。
++
++    ``read_conversation`` → ``as_openai_message``（/compress 决策同款读路径）→
++    HANDOFF 投影 → ``kanban_precompress`` 的三个编码函数。不经 worker RPC 取
++    历史（8MB 帧限制会在预检自身重现）。
++    """
++    from gateway.session_persistence import authority_persistence
++    from hermes_cli import kanban_precompress as kpc
++    store = authority_persistence(authority)
++    messages = [m.as_openai_message()
++                for m in store.messages.read_conversation(session_id)]
++    rows = _handoff_projection(messages)
++    return kpc.precheck_verdict(kpc.history_frame_bytes(messages),
++                                kpc.archive_journal_bytes(rows),
++                                kpc.archive_receipt_bytes(rows))
++
++
++def _resolve_route_session(authority, actor, name):
++    """Session 头名字 → 会话 ref（受理侧 resolve_titled_session 同款，missing_ok）。"""
++    from gateway.session_local_title import resolve_titled_session
++    return resolve_titled_session(authority, actor, name, missing_ok=True)
++
++
++def _scan_ready_routes():
++    """默认板 ready 卡的 Session 头扫描（去重路由；同步，off-loop 调用）。
++
++    多板扫描为后续增强：维护表跨板互斥由 PK（profile+route_key）保证，本 v1
++    扫描范围与受控验收环境（单默认板）一致。
++    """
++    from contextlib import closing
++    from hermes_cli import kanban_db_connect as kbc
++    from hermes_cli.kanban_session_route import parse_session_header, route_key_for
++    routes = {}
++    with closing(kbc.connect()) as conn:
++        rows = conn.execute(
++            "SELECT id, assignee, body FROM tasks WHERE status='ready'").fetchall()
++    for row in rows:
++        header = parse_session_header(row['body'])
++        if not header.specified or header.name is None:
++            continue
++        key = (row['assignee'], route_key_for(header.name))
++        entry = routes.setdefault(key, {'name': header.name, 'tasks': []})
++        entry['tasks'].append(row['id'])
++    return routes
++
++
++def _mark_maintenance_required(task_ids, row):
++    """置卡 blocked（无类型停放——断路器同款）+ maintenance_required 原因事件。
++
++    幂等（已 blocked 跳过）；不新增 block kind（不触碰 kanban_db 的既有类型
++    契约）。恢复入口：人工 /compress（prescan 复检达标清路）+ 人工 unblock；
++    断路器语义保证 recompute_ready 不会自动提升无类型 blocked 卡。
++    """
++    from hermes_cli import kanban_db as kb
++    from hermes_cli import kanban_db_connect as kbc
++    from contextlib import closing
++    with closing(kbc.connect()) as conn:
++        for tid in task_ids:
++            try:
++                task = kb.get_task(conn, tid)
++                if task is None or task.status == 'blocked':
++                    continue
++                kb.block_task(conn, tid, reason='maintenance_required')
++                kb._append_event(conn, tid, 'maintenance_required', {
++                    'reason': row.get('last_reason') or 'budget_exhausted',
++                    'state': row.get('state'),
++                    'attempt_count': row.get('attempt_count'),
++                })
++            except Exception:
++                logger.warning("kanban maintenance: mark maintenance_required "
++                               "failed for %s", tid, exc_info=True)
++
++
++async def maintenance_prescan(runner) -> None:
++    """One owner-loop maintenance tick (config: ``kanban.precompression``, default on).
++
++    逐路由分类：路由预留活跃（卡在跑）→ 不干预；维护 running → 在飞；
++    cooldown 未到期 → 等待；cooldown 到期 / exhausted（60s 节流重查）→ 复检：
++    达标 → 清路（人工恢复路径），仍超限 + exhausted → 置卡终态（幂等）；
++    超限且无终态 → try_acquire → 调度受限后台压缩任务。预算耗尽的 acquire
++    拒绝同样置卡终态。
++    """
++    from hermes_cli import kanban_precompress as kpc
++    from hermes_cli.kanban_session_route import RouteReservations, routes_db_path
++    db = str(routes_db_path())
++    try:
++        routes = await asyncio.to_thread(_scan_ready_routes)
++    except Exception:
++        logger.exception("kanban maintenance: board scan failed")
++        return
++    now = time.time()
++    for (profile, route_key), info in routes.items():
++        try:
++            holder = await asyncio.to_thread(
++                RouteReservations().find, profile=profile, route_key=route_key)
++            if holder is not None:
++                continue  # 该路由有活跃派发（卡在跑）——不干预
++            maintained = await asyncio.to_thread(
++                kpc.maintenance_held, db, profile, route_key)
++            if maintained is not None:
++                state = maintained['state']
++                if state == 'running':
++                    continue  # 压缩在飞（单飞互斥）
++                if state == 'cooldown':
++                    next_at = maintained['next_attempt_at']
++                    if next_at is None or next_at > now:
++                        continue  # 失败退避未到期
++                elif state == 'exhausted':
++                    # 低频复检（人工 /compress 后的恢复路径）；节流避免每 tick
++                    # 对超大会话全量重读
++                    if now - (maintained['updated_at'] or 0) < _EXHAUSTED_RECHECK_SECONDS:
++                        continue
++                    await asyncio.to_thread(
++                        kpc.touch_maintenance, db, profile, route_key)
++            authority = _authority_for_profile(runner, profile)
++            if authority is None:
++                continue
++            actor = _actor_for(authority, route_key)
++            ref = await asyncio.to_thread(
++                _resolve_route_session, authority, actor, info['name'])
++            if ref is None:
++                continue  # 名字尚无会话（新卡未派发过，受理侧会建）→ 无从预检
++            verdict = await asyncio.to_thread(
++                _session_capacity, authority, ref.session_id)
++            if not verdict['over_limit']:
++                if maintained is not None:
++                    # 人工压缩/自然缩小后达标 → 清路（含 exhausted 行），下 tick
++                    # 正常派发
++                    await asyncio.to_thread(
++                        kpc.clear_maintenance, db, profile, route_key)
++                    logger.info("kanban maintenance: %s/%s under limit after "
++                                "recovery — route cleared", profile, route_key)
++                continue
++            if maintained is not None and maintained['state'] == 'exhausted':
++                # 预算耗尽且仍超限 → 终态可见（幂等）
++                await asyncio.to_thread(
++                    _mark_maintenance_required, info['tasks'], maintained)
++                continue
++            token, row = await asyncio.to_thread(
++                kpc.try_acquire_maintenance, db, profile, route_key,
++                session_id=ref.session_id, task_id=info['tasks'][0])
++            if token is None:
++                if row is not None and row['state'] == 'exhausted':
++                    await asyncio.to_thread(
++                        _mark_maintenance_required, info['tasks'], row)
++                continue
++            logger.info("kanban maintenance: over-limit route %s/%s (%s) — "
++                        "compressing before claim (attempt %d)",
++                        profile, route_key, ','.join(verdict['reasons']),
++                        row['attempt_count'])
++            asyncio.create_task(_maintenance_compress(
++                runner, db, profile, route_key, ref.session_id,
++                row['request_id'], token))
++        except Exception:
++            logger.exception("kanban maintenance: route %s/%s handling failed",
++                             profile, route_key)
++
++
++async def _maintenance_compress(runner, db, profile, route_key, session_id,
++                                request_id, token):
++    """受限后台压缩任务：原生 ``mutate_session(compress)`` → 复检 → 释放/退避。
++
++    - claim_gate／revision-generation 栅栏／receipt／post-hooks 全原生；
++    - 租约超时不主动释放（mutation 经 shield 继续跑；行自然过期由
++      ``try_acquire`` 回收，request_id exact-retry 幂等防重复摘要）；
++    - token CAS 收尾：过期后被新持有者回收时，旧任务的释放自然失败（正确归属）。
++    """
++    from hermes_cli import kanban_precompress as kpc
++    authority = _authority_for_profile(runner, profile)
++    if authority is None:
++        return
++    actor = _actor_for(authority, route_key)
++    try:
++        await _compress_with_fence(authority, actor, session_id, request_id)
++    except Exception as exc:
++        reason = getattr(exc, 'reason', None) or type(exc).__name__
++        logger.warning("kanban maintenance: compress failed for %s/%s (%s)",
++                       profile, route_key, reason)
++        await asyncio.to_thread(kpc.release_maintenance, db, profile, route_key,
++                                token=token, outcome='compress_failed')
++        return
++    try:
++        verdict = await asyncio.to_thread(_session_capacity, authority, session_id)
++    except Exception:
++        logger.exception("kanban maintenance: post-compress recheck failed "
++                         "for %s/%s", profile, route_key)
++        verdict = {'over_limit': True, 'reasons': ['recheck_failed']}
++    outcome = 'still_over_limit' if verdict['over_limit'] else 'success'
++    await asyncio.to_thread(kpc.release_maintenance, db, profile, route_key,
++                            token=token, outcome=outcome)
++    if outcome == 'success':
++        logger.info("kanban maintenance: %s/%s compressed and under limit — "
++                    "route free, next tick dispatches", profile, route_key)
++
++
++async def _compress_with_fence(authority, actor, session_id, request_id):
++    """经原生 ``mutate_session`` 压缩；``expected_revision`` 栅栏冲突重读重试。
++
++    params 形态对齐 ``_FIELDS`` 校验（session_mutations.py:23）与 B 组 A/B 实验
++    实跑成功的调用；payload ``{'focus': ''}`` 经 ``compress_request`` 的
++    ``set(payload) <= {'focus'}`` 分支解析为默认全压缩。
++    """
++    from gateway.session_persistence import authority_persistence
++    from gateway.session_contract import SessionRef
++    from gateway.session_mutations import mutate_session
++    ref = SessionRef(authority.profile_id, session_id)
++    store = authority_persistence(authority)
++    for _attempt in range(_FENCE_ATTEMPTS):
++        row = await asyncio.to_thread(store.sessions.get, session_id)
++        if row is None:
++            raise RuntimeError('session_not_found')
++        params = {'operation': 'compress', 'session_id': session_id,
++                  'request_id': request_id,
++                  'expected_revision': row.runtime_revision,
++                  'payload': {'focus': ''}}
++        try:
++            return await mutate_session(authority, actor, ref, params)
++        except Exception as exc:
++            reason = getattr(exc, 'reason', '')
++            if (reason in {'revision_conflict', 'stale_generation'}
++                    and _attempt + 1 < _FENCE_ATTEMPTS):
++                continue  # 期间有 turn/编辑落了新 revision → 重读重试
++            raise
++    raise RuntimeError('fence_attempts_exhausted')
+diff --git a/gateway/kanban_watchers.py b/gateway/kanban_watchers.py
+index 0d2a832290d..1c53d72d2e7 100644
+--- a/gateway/kanban_watchers.py
++++ b/gateway/kanban_watchers.py
+@@ -305,6 +305,17 @@ class GatewayKanbanWatchersMixin:
+                     # See #49638.
+                     if _ad_enabled:
+                         await _to_thread_process_service(dispatcher.auto_decompose_tick, _ad_per_tick)
++                    # v0.1.4 pre-compression: the owner-loop maintenance prescan runs
++                    # before the dispatch thread claims — over-limit routes get a
++                    # maintenance hold (the dispatch gate skips the claim; the card
++                    # stays ready, unbilled) and a bounded owner-side compress through
++                    # the native mutation coordinator (kanban.precompression, default on).
++                    if kanban_cfg.get('precompression', True):
++                        try:
++                            from gateway.kanban_maintenance import maintenance_prescan
++                            await maintenance_prescan(self)
++                        except Exception:
++                            logger.exception("kanban maintenance: prescan tick failed")
+                     results = await _to_thread_process_service(dispatcher.tick_once)
+                     any_spawned = _log_spawn_results(results)
+                     ready_pending = await _to_thread_process_service(dispatcher.ready_nonempty)
+diff --git a/hermes_cli/kanban_db_dispatch.py b/hermes_cli/kanban_db_dispatch.py
+index 18cb00a7c03..87890f4d174 100644
+--- a/hermes_cli/kanban_db_dispatch.py
++++ b/hermes_cli/kanban_db_dispatch.py
+@@ -2070,6 +2070,18 @@ class _RouteHold:
+     token: Optional[str] = None  # None in a dry-run probe
+ 
+ 
++def _maintenance_hold_for(profile, route_key):
++    """The pre-compression maintenance hold for a route, or ``None`` when none
++    is (or can be) held — a missing routes db file is simply "not held", so this
++    read never creates one (a dry-run tick stays read-only)."""
++    from hermes_cli import kanban_precompress
++    from hermes_cli.kanban_session_route import routes_db_path
++    db = routes_db_path()
++    if not db.exists():
++        return None
++    return kanban_precompress.maintenance_held(str(db), profile, route_key)
++
++
+ def _session_route_admission(conn, task_id, assignee, result, *, dry_run, board):
+     """Reserve the card's named session route before the claim (admission gate).
+ 
+@@ -2092,6 +2104,21 @@ def _session_route_admission(conn, task_id, assignee, result, *, dry_run, board)
+     name = header.name
+     reservations = RouteReservations()
+     route_key = route_key_for(header.name)
++    # v0.1.4 pre-compression gate: an over-limit session under owner-side
++    # maintenance (see kanban_precompress) skips the claim entirely — the card
++    # stays ``ready``, unclaimed, unbilled; no attempt, no failure budget.
++    # The compress itself runs on the owner loop through the native mutation
++    # coordinator; the hold is released on success and the next tick dispatches.
++    maintenance = _maintenance_hold_for(assignee, route_key)
++    if maintenance is not None:
++        result.skipped_session_route.append((task_id, "maintenance"))
++        if not dry_run:
++            _write_route_skip_event(conn, task_id, "maintenance", {
++                "route_name": header.name,
++                "state": maintenance.get("state"),
++                "last_reason": maintenance.get("last_reason"),
++            })
++        return None
+     if dry_run:
+         # A dry-run tick reports, it never mutates: the holder probe reads only.
+         holder = reservations.find(profile=assignee, route_key=route_key)
+diff --git a/hermes_cli/kanban_precompress.py b/hermes_cli/kanban_precompress.py
+new file mode 100644
+index 00000000000..61e20c5a2bd
+--- /dev/null
++++ b/hermes_cli/kanban_precompress.py
+@@ -0,0 +1,328 @@
++"""派卡前预压缩的容量度量与维护预留（Dispatching-Spawn v0.1.4 扩展）。
++
++带 ``Session:`` 头的路由卡在大型持久会话上撞三层容量限制（受控实证
++``Review/t_outbox-ab-实验-20261201/``）：
++
++- ws 帧 8MB（``_OwnerLink`` max_size；worker 启动加载历史的响应帧，UTF-8 形态）；
++- worker journal 4MB（``_save`` ensure_ascii；``compression.archive`` 归档批次）；
++- owner receipt 4MB（``RECEIPT_PAYLOAD_MAX_BYTES``；``worker.persist`` 请求）。
++
++本模块只做两件事（纯 hermes_cli 层，不 import persistence/gateway）：
++
++1. 三个独立编码函数 + verdict——「当前投影的精确字节 + 显式保守边界」，不是对未来
++   归档内容或新增消息的保证；TOCTOU 残余由现行 fence-gated 行为兜底（设计稿 §5）。
++2. 维护预留（routes 域独立表 ``maintenance_reservations``）——认领前准备的单飞互斥、
++   预算、退避与 exhausted 终态；卡面复用现有 blocked+原因事件，不新增 task status。
++
++维护状态机（PK = profile+route_key，预算按逻辑路由计，多卡同路由只压缩一次）::
++
++    无 → running（租约 expires_at，压缩任务在飞）
++      → outcome=success 且复检通过 → 删除行 → 下 tick 正常派发
++      → outcome=compress_failed / still_over_limit → cooldown（attempt_count 保留）
++      → cooldown 到期 / 租约过期回收 → running（count+1；request_id 稳定——
++        mutate 层 exact-retry 对已提交回执幂等，防重复压缩）
++      → attempt_count > MAX → exhausted（卡置 blocked+maintenance_required；
++        24h TTL 或人工 /compress+unblock 恢复）
++
++线程边界：dispatcher（线程）只读预留做门跳过（不读写成员会话库）；预检与压缩在
++owner 侧（watcher loop）。过期 running 不再视为 held——竞态 claim 由原生 claim_gate
++在受理侧串行化，不由本表保证。
++"""
++from __future__ import annotations
++
++import json
++import sqlite3
++import time
++import uuid
++from contextlib import contextmanager
++from typing import Optional
++
++# --- 三层容量限制（实测依据：Review/t_outbox-ab-实验-20261201/） ---
++FRAME_LIMIT_BYTES = 8 * 1024 * 1024     # _OwnerLink max_size（runtime_session_store.py:159）
++JOURNAL_LIMIT_BYTES = 4 * 1024 * 1024   # worker journal _save max_bytes
++RECEIPT_LIMIT_BYTES = 4 * 1024 * 1024   # RECEIPT_PAYLOAD_MAX_BYTES（owner 侧契约常量）
++
++# --- 触发阈值（保守边界；校准以隔离验收轮实测为准） ---
++FRAME_SAFETY = 0.75     # 帧层 6MB 触发：A2（9.09MB）远超、A2b（6.9MB）亦触发（正确，其 journal 层确已超限）
++JOURNAL_SAFETY = 0.5    # journal 2MB 触发：A2b ×6.1 对齐；生产 Ruby 会话全列 8MB 远超
++RECEIPT_SAFETY = 0.8
++
++# RPC 响应 envelope 常量（{'jsonrpc','id','result'} 包裹；服务端分隔符形态由隔离验收钉定）
++RESPONSE_ENVELOPE_BYTES = 64
++
++# --- 维护生命周期 ---
++MAINTENANCE_MAX_ATTEMPTS = 3
++MAINTENANCE_TTL_SECONDS = 900.0              # running 租约（真实 LLM 压缩可达分钟级）
++MAINTENANCE_BACKOFF_SECONDS = 60.0           # 失败冷却
++MAINTENANCE_EXHAUSTED_TTL_SECONDS = 86400.0  # exhausted 兜底恢复窗口（人工恢复之外）
++
++MAINTENANCE_SCHEMA = """
++CREATE TABLE IF NOT EXISTS maintenance_reservations (
++    profile         TEXT NOT NULL,
++    route_key       TEXT NOT NULL,
++    session_id      TEXT,
++    task_id         TEXT,
++    request_id      TEXT NOT NULL,
++    token           TEXT NOT NULL,
++    attempt_count   INTEGER NOT NULL DEFAULT 0,
++    state           TEXT NOT NULL,
++    last_reason     TEXT,
++    created_at      REAL NOT NULL,
++    updated_at      REAL NOT NULL,
++    expires_at      REAL NOT NULL,
++    next_attempt_at REAL,
++    PRIMARY KEY (profile, route_key)
++)
++"""
++
++_BUSY_TIMEOUT_SECONDS = 30.0
++
++
++# ---------- 三层容量估算（各自独立编码；一个大小值不可替代三者） ----------
++
++def _archive_payload(rows):
++    """与 ``runtime_session_compression._apply('compression.archive', …)`` 同形的载荷。"""
++    return {'messages': rows, 'model_config_patch': None, 'watermark': None,
++            'lock_holder': None, 'tail_count': 0, 'carried_messages': [],
++            'covered_ids': None, 'unresolved_held': None, 'held_for_cas': None}
++
++
++def history_frame_bytes(messages) -> int:
++    """``compression.history`` 响应帧的字节估算（UTF-8 紧凑 + envelope 常量）。
++
++    A2 实证 owner 响应为 UTF-8 形态（3.03M chars → 9,090,904B ≈ ×3），非 ensure_ascii
++    （×6）；服务端分隔符形态由隔离验收钉定，envelope 常量吸收该差异。
++    """
++    body = json.dumps({'messages': messages}, ensure_ascii=False, allow_nan=False,
++                      separators=(',', ':'))
++    return len(body.encode('utf-8')) + RESPONSE_ENVELOPE_BYTES
++
++
++def archive_journal_bytes(rows, *, sequence: int = 1) -> int:
++    """worker journal 挂起 ``compression.archive`` entry 的字节（ensure_ascii 紧凑）。
++
++    entry 形态对齐 ``runtime_session_store._apply``（:315）：
++    ``{'sequence', 'operation', 'payload'}``；A2b 实测 ×6.1（2.3M chars → 14,078,271B）。
++    """
++    entry = {'sequence': sequence, 'operation': 'compression.archive',
++             'payload': _archive_payload(rows)}
++    journal = {'pending': [entry], 'next_sequence': sequence + 1, 'scope': {}}
++    return len(json.dumps(journal, ensure_ascii=True, allow_nan=False,
++                          separators=(',', ':')).encode('utf-8'))
++
++
++def archive_receipt_bytes(rows, *, sequence: int = 1) -> int:
++    """``worker.persist`` 请求的字节（默认 json.dumps：ensure_ascii+空格分隔）。
++
++    ``runtime_session_store.rpc``（:185）实测形态；即 owner 侧
++    ``RECEIPT_PAYLOAD_MAX_BYTES`` 的检查对象（invalid_params，错误串与 journal 层不同）。
++    """
++    entry = {'sequence': sequence, 'operation': 'compression.archive',
++             'payload': _archive_payload(rows)}
++    params = {'session_id': '', 'epoch': 0, **entry}
++    request = json.dumps({'jsonrpc': '2.0', 'id': 0, 'method': 'worker.persist',
++                          'params': params})
++    return len(request.encode('utf-8'))
++
++
++def precheck_verdict(frame_bytes: int, journal_bytes: int, receipt_bytes: int) -> dict:
++    """三层判定：任一估算达到安全阈值即 over_limit（触发认领前维护准备）。
++
++    阈值含安全边界——估算与真实归档载荷的字段漂移由余量吸收；判定是「当前投影
++    的精确字节」，非未来保证（运行中增长超限仍走现行 fence-gated 行为）。
++    """
++    reasons = []
++    if frame_bytes >= int(FRAME_LIMIT_BYTES * FRAME_SAFETY):
++        reasons.append('frame_limit')
++    if journal_bytes >= int(JOURNAL_LIMIT_BYTES * JOURNAL_SAFETY):
++        reasons.append('journal_limit')
++    if receipt_bytes >= int(RECEIPT_LIMIT_BYTES * RECEIPT_SAFETY):
++        reasons.append('receipt_limit')
++    return {'over_limit': bool(reasons), 'reasons': reasons,
++            'bytes': {'frame': frame_bytes, 'journal': journal_bytes,
++                      'receipt': receipt_bytes}}
++
++
++# ---------- 维护预留（routes 域独立表；与 route_reservations 平行，不混用语义） ----------
++
++@contextmanager
++def _immediate(conn: sqlite3.Connection):
++    """一次原子维护写：``BEGIN IMMEDIATE`` 串行化竞争者（kanban_session_route 同款）。"""
++    conn.execute('BEGIN IMMEDIATE')
++    try:
++        yield
++    except BaseException:
++        conn.rollback()
++        raise
++    else:
++        conn.commit()
++
++
++def _connect(db) -> sqlite3.Connection:
++    conn = sqlite3.connect(db, timeout=_BUSY_TIMEOUT_SECONDS)
++    conn.row_factory = sqlite3.Row
++    conn.executescript(MAINTENANCE_SCHEMA)   # 幂等：首次使用时建表
++    return conn
++
++
++def _row_dict(row) -> Optional[dict]:
++    return {key: row[key] for key in row.keys()} if row is not None else None
++
++
++def maintenance_held(db, profile: str, route_key: str) -> Optional[dict]:
++    """gate 视角的维护占用：running（未过期）／cooldown／exhausted（恢复窗口未开）。
++
++    过期 running 不算 held——竞态 claim 由原生 claim_gate 在受理侧串行化；过期
++    exhausted 同理（恢复窗口已开，owner 侧 prescan 将重建或清路）。
++    """
++    from pathlib import Path
++    if not Path(db).exists():
++        return None  # 无 routes 库文件 → 不可能有维护预留；读路径不建库（dry-run 纯读）
++    now = time.time()
++    conn = _connect(db)
++    try:
++        row = conn.execute('SELECT * FROM maintenance_reservations '
++                           'WHERE profile=? AND route_key=?',
++                           (profile, route_key)).fetchone()
++    finally:
++        conn.close()
++    if row is None:
++        return None
++    state = row['state']
++    if state == 'running':
++        return _row_dict(row) if row['expires_at'] > now else None
++    if state == 'exhausted':
++        until = row['next_attempt_at']
++        return _row_dict(row) if until is None or until > now else None
++    return _row_dict(row)
++
++
++def try_acquire_maintenance(db, profile: str, route_key: str, *, session_id,
++                            task_id=None, ttl_seconds=None):
++    """原子获取维护预留：成功 → ``(token, row)``；拒绝 → ``(None, row)``。
++
++    拒绝即 busy 同款语义：冲突卡保持 ready、不 claim、不烧任务失败预算。
++    每次成功获取 ``attempt_count`` +1（预算按逻辑路由计，同路由多卡只压缩一次）；
++    租约过期/冷却到期回收时 **request_id 保持稳定**——mutate 层 exact-retry 对已提交
++    回执幂等，防网关重启或超时后的重复压缩。
++    """
++    now = time.time()
++    ttl = MAINTENANCE_TTL_SECONDS if ttl_seconds is None else float(ttl_seconds)
++    conn = _connect(db)
++    try:
++        with _immediate(conn):
++            row = conn.execute('SELECT * FROM maintenance_reservations '
++                               'WHERE profile=? AND route_key=?',
++                               (profile, route_key)).fetchone()
++            if row is not None:
++                state, next_at = row['state'], row['next_attempt_at']
++                if state == 'running' and row['expires_at'] > now:
++                    return None, _row_dict(row)          # 压缩在飞：单飞互斥
++                if state == 'cooldown' and next_at is not None and next_at > now:
++                    return None, _row_dict(row)          # 失败退避中
++                if state == 'exhausted' and (next_at is None or next_at > now):
++                    return None, _row_dict(row)          # 预算终态（恢复窗口未开）
++                if state == 'exhausted':
++                    # 恢复窗口已开 → 全新周期（重置预算与 request_id）
++                    conn.execute('DELETE FROM maintenance_reservations '
++                                 'WHERE profile=? AND route_key=?', (profile, route_key))
++                else:
++                    count = row['attempt_count'] + 1
++                    if count > MAINTENANCE_MAX_ATTEMPTS:
++                        conn.execute('UPDATE maintenance_reservations SET state=?, '
++                                     'last_reason=?, updated_at=?, next_attempt_at=? '
++                                     'WHERE profile=? AND route_key=?',
++                                     ('exhausted', 'budget_exhausted', now,
++                                      now + MAINTENANCE_EXHAUSTED_TTL_SECONDS,
++                                      profile, route_key))
++                        return None, _row_dict(conn.execute(
++                            'SELECT * FROM maintenance_reservations '
++                            'WHERE profile=? AND route_key=?',
++                            (profile, route_key)).fetchone())
++                    token = uuid.uuid4().hex
++                    conn.execute('UPDATE maintenance_reservations SET token=?, '
++                                 'attempt_count=?, state=?, task_id=?, session_id=?, '
++                                 'expires_at=?, updated_at=?, next_attempt_at=NULL '
++                                 'WHERE profile=? AND route_key=?',
++                                 (token, count, 'running', task_id, session_id,
++                                  now + ttl, now, profile, route_key))
++                    return token, _row_dict(conn.execute(
++                        'SELECT * FROM maintenance_reservations '
++                        'WHERE profile=? AND route_key=?',
++                        (profile, route_key)).fetchone())
++            # 无行（或 exhausted 已按新周期清除）→ 新登记（attempt 1）
++            token, request_id = uuid.uuid4().hex, uuid.uuid4().hex
++            conn.execute('INSERT INTO maintenance_reservations '
++                         '(profile, route_key, session_id, task_id, request_id, token, '
++                         'attempt_count, state, last_reason, created_at, updated_at, '
++                         'expires_at, next_attempt_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
++                         (profile, route_key, session_id, task_id, request_id, token,
++                          1, 'running', None, now, now, now + ttl, None))
++            return token, _row_dict(conn.execute(
++                'SELECT * FROM maintenance_reservations '
++                'WHERE profile=? AND route_key=?',
++                (profile, route_key)).fetchone())
++    finally:
++        conn.close()
++
++
++def release_maintenance(db, profile: str, route_key: str, *, token, outcome: str) -> bool:
++    """token CAS 收尾：``success`` → 删除行（路由自由，下 tick 正常派发）。
++
++    其余 outcome（``compress_failed``/``still_over_limit`` 等）→ cooldown 退避，
++    ``attempt_count`` 保留。租约超时未收尾**不**调用本函数——底层摘要可能仍在跑
++    （mutation 经 shield），行自然过期后由 ``try_acquire`` 回收，request_id 幂等。
++    """
++    now = time.time()
++    conn = _connect(db)
++    try:
++        with _immediate(conn):
++            row = conn.execute('SELECT * FROM maintenance_reservations '
++                               'WHERE profile=? AND route_key=?',
++                               (profile, route_key)).fetchone()
++            if row is None or row['token'] != token:
++                return False
++            if outcome == 'success':
++                conn.execute('DELETE FROM maintenance_reservations '
++                             'WHERE profile=? AND route_key=?', (profile, route_key))
++                return True
++            conn.execute('UPDATE maintenance_reservations SET state=?, last_reason=?, '
++                         'next_attempt_at=?, updated_at=? WHERE profile=? AND route_key=?',
++                         ('cooldown', outcome, now + MAINTENANCE_BACKOFF_SECONDS,
++                          now, profile, route_key))
++            return True
++    finally:
++        conn.close()
++
++
++def clear_maintenance(db, profile: str, route_key: str) -> bool:
++    """无条件清路（预检已通过的恢复路径）。
++
++    owner 侧 prescan 复检达标时调用（人工 ``/compress`` 后 revision 变化、或会话
++    自然缩小）：删行后下个 tick 正常派发。与 ``release('success')`` 的差别在于
++    不校验 token——恢复路径的调用方是 prescan 本身，而非持有 token 的压缩任务。
++    """
++    conn = _connect(db)
++    try:
++        with _immediate(conn):
++            deleted = conn.execute('DELETE FROM maintenance_reservations '
++                                   'WHERE profile=? AND route_key=?',
++                                   (profile, route_key)).rowcount
++        return deleted == 1
++    finally:
++        conn.close()
++
++
++def touch_maintenance(db, profile: str, route_key: str) -> None:
++    """复检节流戳：exhausted 行的低频重查（人工恢复路径），默认 60s 一次。
++
++    避免对已终态的超大会话每 tick 全量重读（预检本身有秒级读开销）。
++    """
++    conn = _connect(db)
++    try:
++        with _immediate(conn):
++            conn.execute('UPDATE maintenance_reservations SET updated_at=? '
++                         'WHERE profile=? AND route_key=?',
++                         (time.time(), profile, route_key))
++    finally:
++        conn.close()
+diff --git a/tests/hermes_cli/test_kanban_dispatch_precompress.py b/tests/hermes_cli/test_kanban_dispatch_precompress.py
+new file mode 100644
+index 00000000000..e6ef78aea90
+--- /dev/null
++++ b/tests/hermes_cli/test_kanban_dispatch_precompress.py
+@@ -0,0 +1,121 @@
++"""派卡前预压缩的派发门集成测试（RED 首轮）。
++
++维护预留 held 的路由卡不 claim（无 task run/attempt，不烧任务失败预算）、不
++spawn；预留释放（success）后下个 tick 正常派发（B4 形态）。维护行由 owner 侧
++prescan 登记的真实链路在隔离验收轮验证（另行报批）；此处直接构造预留行驱动门
++行为。无头卡不受影响（回归见 test_kanban_dispatch_session_route 既有套件）。
++"""
++from __future__ import annotations
++
++import sqlite3
++import time
++from pathlib import Path
++
++from hermes_cli import kanban_db as kb
++from hermes_cli import kanban_db_connect as kbc
++from hermes_cli import kanban_db_dispatch as kbd
++from hermes_cli.kanban_precompress import release_maintenance, try_acquire_maintenance
++from hermes_cli.kanban_session_route import route_key_for
++
++
++def _isolated_home(tmp_path, monkeypatch):
++    home = tmp_path / ".hermes"
++    home.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.setattr(Path, "home", lambda: tmp_path)
++    monkeypatch.setenv("HERMES_KANBAN_ROUTES_DB", str(tmp_path / "kanban-routes.db"))
++    kb.init_db()
++    return home
++
++
++def _profile_ok(monkeypatch, ok=True):
++    from hermes_cli import profiles
++    monkeypatch.setattr(profiles, "profile_exists", lambda name: ok)
++
++
++def _spawn_recorder(calls, *, pid=4242, fail=False):
++    def spawn(task, workspace, board=None):
++        calls.append((task.id, workspace))
++        if fail:
++            raise RuntimeError("spawn refused")
++        return pid
++    return spawn
++
++
++def _create_routed(conn, body, assignee="ruby"):
++    return kb.create_task(conn, title="demo", assignee=assignee, body=body)
++
++
++def test_maintenance_held_card_skips_claim(tmp_path, monkeypatch):
++    """维护中的路由卡：不 claim、不 spawn、不烧预算，卡保持 ready（可见跳过事件）。"""
++    _isolated_home(tmp_path, monkeypatch)
++    _profile_ok(monkeypatch)
++    calls = []
++    routes_db = str(tmp_path / "kanban-routes.db")
++    with kbc.connect() as conn:
++        tid = _create_routed(conn, "Session: big-route\n\ndo the work")
++        token, row = try_acquire_maintenance(routes_db, "ruby",
++                                             route_key_for("big-route"),
++                                             session_id="s-1", task_id=tid)
++        assert token and row["state"] == "running"
++        res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
++        task = kb.get_task(conn, tid)
++        events = [(e.kind, e.payload) for e in kb.list_events(conn, tid)]
++    assert res.spawned == [] and calls == []
++    assert res.skipped_session_route == [(tid, "maintenance")]
++    assert task.status == "ready" and task.claim_lock is None
++    skips = [p for k, p in events if k == "skipped_session_route"]
++    assert len(skips) == 1
++    assert skips[0]["skip"] == "maintenance"
++    assert skips[0]["state"] == "running" and skips[0]["route_name"] == "big-route"
++
++
++def test_maintenance_released_route_dispatches(tmp_path, monkeypatch):
++    """维护释放（success）后：下个 tick 正常 claim+spawn（B4 正控制形态）。"""
++    _isolated_home(tmp_path, monkeypatch)
++    _profile_ok(monkeypatch)
++    calls = []
++    routes_db = str(tmp_path / "kanban-routes.db")
++    with kbc.connect() as conn:
++        tid = _create_routed(conn, "Session: freed-route\n\ndo the work")
++        key = route_key_for("freed-route")
++        token, _ = try_acquire_maintenance(routes_db, "ruby", key,
++                                           session_id="s-1", task_id=tid)
++        assert token
++        assert release_maintenance(routes_db, "ruby", key, token=token,
++                                   outcome="success") is True
++        res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
++        task = kb.get_task(conn, tid)
++    assert res.skipped_session_route == []
++    assert res.spawned and [t for t, _, _ in res.spawned] == [tid]
++    assert task.status == "running" and calls
++
++
++def test_maintenance_exhausted_blocks_with_reason(tmp_path, monkeypatch):
++    """预算耗尽的 exhausted 行同样门控，事件携带 state/last_reason（可见终态原因）。"""
++    _isolated_home(tmp_path, monkeypatch)
++    _profile_ok(monkeypatch)
++    calls = []
++    routes_db = str(tmp_path / "kanban-routes.db")
++    with kbc.connect() as conn:
++        tid = _create_routed(conn, "Session: stuck-route\n\ndo the work")
++        token, _ = try_acquire_maintenance(routes_db, "ruby",
++                                           route_key_for("stuck-route"),
++                                           session_id="s-1", task_id=tid)
++        assert token
++        # 直接置 exhausted（预算耗尽状态转移的单元形态已在模块测试覆盖）
++        mconn = sqlite3.connect(routes_db)
++        mconn.execute("UPDATE maintenance_reservations SET state='exhausted', "
++                      "last_reason='still_over_limit', next_attempt_at=? "
++                      "WHERE profile='ruby'", (time.time() + 86400.0,))
++        mconn.commit()
++        mconn.close()
++        res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
++        task = kb.get_task(conn, tid)
++        events = [(e.kind, e.payload) for e in kb.list_events(conn, tid)]
++    assert res.spawned == [] and calls == []
++    assert res.skipped_session_route == [(tid, "maintenance")]
++    assert task.status == "ready" and task.claim_lock is None
++    skips = [p for k, p in events if k == "skipped_session_route"]
++    assert len(skips) == 1
++    assert skips[0]["state"] == "exhausted" and skips[0]["last_reason"] == "still_over_limit"
+diff --git a/tests/hermes_cli/test_kanban_maintenance.py b/tests/hermes_cli/test_kanban_maintenance.py
+new file mode 100644
+index 00000000000..e9da8d4f229
+--- /dev/null
++++ b/tests/hermes_cli/test_kanban_maintenance.py
+@@ -0,0 +1,202 @@
++"""gateway/kanban_maintenance 协调器单元测试（dev 红绿门槛内）。
++
++诚实范围：结果处理逻辑（成功复检释放／失败退避／仍超限预算路径）、authority
++注册表解析、expected_revision 栅栏重试。真实 mutate_session 链路（claim_gate/
++收尾/授权）属隔离验收轮（另行报批）——该层契约经 fence 单测与 B 组 A/B 实验
++实跑证据（Review/t_outbox-ab-实验-20261201/）共同覆盖。
++"""
++from __future__ import annotations
++
++import asyncio
++import sqlite3
++import time
++import types
++
++import pytest
++
++from gateway import kanban_maintenance as km
++from hermes_cli import kanban_precompress as kpc
++
++
++class _FakeRegistry:
++    def __init__(self, entries):
++        self._entries = entries  # [(profile_name, authority)]
++
++    def __iter__(self):
++        return iter(a for _, a in self._entries)
++
++    def profile_name(self, authority):
++        for name, a in self._entries:
++            if a is authority:
++                return name
++        return None
++
++
++class _FakeAuthority:
++    profile_id = 'fx-home'
++
++
++class _FakeRunner:
++    def __init__(self, registry):
++        self.session_authorities = registry
++
++
++def _run(coro):
++    return asyncio.run(coro)
++
++
++@pytest.fixture
++def maint_db(tmp_path):
++    path = str(tmp_path / 'kanban-routes.db')
++    conn = sqlite3.connect(path)
++    conn.executescript(kpc.MAINTENANCE_SCHEMA)
++    conn.commit()
++    conn.close()
++    return path
++
++
++# ---------- authority 注册表解析 ----------
++
++def test_authority_for_profile():
++    fx, other = _FakeAuthority(), _FakeAuthority()
++    runner = _FakeRunner(_FakeRegistry([('fx', fx), ('other', other)]))
++    assert km._authority_for_profile(runner, 'fx') is fx
++    assert km._authority_for_profile(runner, 'missing') is None
++    assert km._authority_for_profile(_FakeRunner(None), 'fx') is None  # 裸 runner 无注册表
++
++
++# ---------- 压缩任务结果处理 ----------
++
++def _acquired(maint_db, route='route-1'):
++    token, row = kpc.try_acquire_maintenance(
++        maint_db, 'fx', route, session_id='s-1', task_id='t-1')
++    assert token
++    return token, row
++
++
++def test_compress_task_success_releases(maint_db, monkeypatch):
++    """成功 + 复检达标 → release('success')：行删除、路由自由（B4 形态）。"""
++    fx = _FakeAuthority()
++    runner = _FakeRunner(_FakeRegistry([('fx', fx)]))
++    token, row = _acquired(maint_db)
++
++    async def fake_compress(authority, actor, session_id, request_id):
++        return {'ok': True}
++
++    monkeypatch.setattr(km, '_compress_with_fence', fake_compress)
++    monkeypatch.setattr(km, '_session_capacity',
++                        lambda authority, sid: {'over_limit': False, 'reasons': []})
++    _run(km._maintenance_compress(runner, maint_db, 'fx', 'route-1', 's-1',
++                                  row['request_id'], token))
++    assert kpc.maintenance_held(maint_db, 'fx', 'route-1') is None
++
++
++def test_compress_task_failure_cooldowns(maint_db, monkeypatch):
++    """压缩异常 → release('compress_failed')：cooldown 退避、attempt 保留。"""
++    fx = _FakeAuthority()
++    runner = _FakeRunner(_FakeRegistry([('fx', fx)]))
++    token, row = _acquired(maint_db)
++
++    async def fake_compress(authority, actor, session_id, request_id):
++        raise RuntimeError('summary_failed')
++
++    monkeypatch.setattr(km, '_compress_with_fence', fake_compress)
++    _run(km._maintenance_compress(runner, maint_db, 'fx', 'route-1', 's-1',
++                                  row['request_id'], token))
++    held = kpc.maintenance_held(maint_db, 'fx', 'route-1')
++    assert held is not None and held['state'] == 'cooldown'
++    assert held['last_reason'] == 'compress_failed'
++    assert held['attempt_count'] == 1  # 预算保留（下次到期重试 count+1）
++
++
++def test_compress_task_still_over_limit_budgets(maint_db, monkeypatch):
++    """成功但复检仍超限 → release('still_over_limit')（预算路径）。"""
++    fx = _FakeAuthority()
++    runner = _FakeRunner(_FakeRegistry([('fx', fx)]))
++    token, row = _acquired(maint_db)
++
++    async def fake_compress(authority, actor, session_id, request_id):
++        return {'ok': True}
++
++    monkeypatch.setattr(km, '_compress_with_fence', fake_compress)
++    monkeypatch.setattr(km, '_session_capacity',
++                        lambda authority, sid: {'over_limit': True,
++                                                'reasons': ['journal_limit']})
++    _run(km._maintenance_compress(runner, maint_db, 'fx', 'route-1', 's-1',
++                                  row['request_id'], token))
++    held = kpc.maintenance_held(maint_db, 'fx', 'route-1')
++    assert held is not None and held['state'] == 'cooldown'
++    assert held['last_reason'] == 'still_over_limit'
++
++
++def test_compress_task_stale_token_release_fails_cleanly(maint_db, monkeypatch):
++    """租约过期被回收后旧任务释放：token CAS 失败（新持有者归属正确）。"""
++    fx = _FakeAuthority()
++    runner = _FakeRunner(_FakeRegistry([('fx', fx)]))
++    token, row = kpc.try_acquire_maintenance(
++        maint_db, 'fx', 'route-1', session_id='s-1', task_id='t-1',
++        ttl_seconds=0.01)
++    assert token
++    time.sleep(0.05)  # 租约过期 → 回收路径（count+1、request_id 稳定）
++    token2, row2 = kpc.try_acquire_maintenance(
++        maint_db, 'fx', 'route-1', session_id='s-1', task_id='t-2')
++    assert token2 and token2 != token and row2['request_id'] == row['request_id']
++
++    async def fake_compress(authority, actor, session_id, request_id):
++        return {'ok': True}
++
++    monkeypatch.setattr(km, '_compress_with_fence', fake_compress)
++    monkeypatch.setattr(km, '_session_capacity',
++                        lambda authority, sid: {'over_limit': False, 'reasons': []})
++    _run(km._maintenance_compress(runner, maint_db, 'fx', 'route-1', 's-1',
++                                  row['request_id'], token))  # 旧 token 收尾
++    # 旧任务的 release CAS 失败 → 新持有者的行仍在
++    held = kpc.maintenance_held(maint_db, 'fx', 'route-1')
++    assert held is not None and held['state'] == 'running'
++
++
++# ---------- expected_revision 栅栏 ----------
++
++class _Row:
++    runtime_revision = 7
++
++
++def test_compress_with_fence_retries_revision_conflict(monkeypatch):
++    """revision_conflict → 重读重试（session_setting_commands fence 同款）。"""
++    monkeypatch.setattr('gateway.session_persistence.authority_persistence',
++                        lambda authority: types.SimpleNamespace(
++                            sessions=types.SimpleNamespace(get=lambda sid: _Row())))
++    calls = []
++
++    async def fake_mutate(authority, actor, ref, params):
++        calls.append(params)
++        if len(calls) == 1:
++            exc = Exception('fence')
++            exc.reason = 'revision_conflict'
++            raise exc
++        return {'compressed': True}
++
++    monkeypatch.setattr('gateway.session_mutations.mutate_session', fake_mutate)
++    fx = _FakeAuthority()
++    result = _run(km._compress_with_fence(fx, object(), 's-1', 'req-1'))
++    assert result == {'compressed': True} and len(calls) == 2
++    assert calls[0]['operation'] == 'compress'
++    assert calls[0]['expected_revision'] == 7
++    assert calls[0]['payload'] == {'focus': ''}
++
++
++def test_compress_with_fence_gives_up_after_attempts(monkeypatch):
++    """栅栏持续竞争 → 有限重试后抛出（不无限循环）。"""
++    monkeypatch.setattr('gateway.session_persistence.authority_persistence',
++                        lambda authority: types.SimpleNamespace(
++                            sessions=types.SimpleNamespace(get=lambda sid: _Row())))
++
++    async def fake_mutate(authority, actor, ref, params):
++        exc = Exception('fence')
++        exc.reason = 'revision_conflict'
++        raise exc
++
++    monkeypatch.setattr('gateway.session_mutations.mutate_session', fake_mutate)
++    fx = _FakeAuthority()
++    with pytest.raises(Exception):
++        _run(km._compress_with_fence(fx, object(), 's-1', 'req-1'))
+diff --git a/tests/hermes_cli/test_kanban_precompress.py b/tests/hermes_cli/test_kanban_precompress.py
+new file mode 100644
+index 00000000000..380ccab6035
+--- /dev/null
++++ b/tests/hermes_cli/test_kanban_precompress.py
+@@ -0,0 +1,221 @@
++"""派卡前预压缩（hermes_cli/kanban_precompress）单元测试——RED 首轮。
++
++诚实范围：本文件钉住三层编码形态（UTF-8 / ensure_ascii / 默认 json.dumps）、verdict
++翻转逻辑与维护预留生命周期（token CAS/TTL/预算/退避）。真实尺寸与网关行为验证属
++隔离验收轮（另行报批）。证据链：Review/t_outbox-ab-实验-20261201/（A2 帧层 ×3、
++A2b journal 层 ×6.1 实测）、agent/runtime_session_store.py（:185 请求序列化、:315
++journal entry 组装、:159 max_size=8MB）。
++"""
++import json
++import sqlite3
++import time
++
++import pytest
++
++from hermes_cli.kanban_precompress import (
++    FRAME_LIMIT_BYTES,
++    FRAME_SAFETY,
++    JOURNAL_LIMIT_BYTES,
++    JOURNAL_SAFETY,
++    MAINTENANCE_MAX_ATTEMPTS,
++    MAINTENANCE_SCHEMA,
++    RESPONSE_ENVELOPE_BYTES,
++    archive_journal_bytes,
++    archive_receipt_bytes,
++    history_frame_bytes,
++    maintenance_held,
++    precheck_verdict,
++    release_maintenance,
++    try_acquire_maintenance,
++)
++
++
++ROUTE = 'name:fx:big-session'
++
++
++def _rows(chars: int, char: str = '中') -> list:
++    return [{'role': 'user', 'content': char * chars}]
++
++
++def _payload(rows: list) -> dict:
++    """与 runtime_session_compression._apply('compression.archive', …) 同形的载荷。"""
++    return {'messages': rows, 'model_config_patch': None, 'watermark': None,
++            'lock_holder': None, 'tail_count': 0, 'carried_messages': [],
++            'covered_ids': None, 'unresolved_held': None, 'held_for_cas': None}
++
++
++# ---------- 三层编码形态（与实测形态对齐） ----------
++
++def test_frame_bytes_wire_form():
++    """帧层：UTF-8 紧凑形态 + envelope 常量（A2 实证 ×3，非 ensure_ascii ×6）。"""
++    messages = _rows(1000)
++    body = json.dumps({'messages': messages}, ensure_ascii=False, allow_nan=False,
++                      separators=(',', ':'))
++    assert history_frame_bytes(messages) == len(body.encode('utf-8')) + RESPONSE_ENVELOPE_BYTES
++
++
++def test_frame_bytes_chinese_physical_amplification():
++    """中文 UTF-8 ×3 物理放大：同字符数中文帧字节 > ASCII 的两倍。"""
++    assert history_frame_bytes(_rows(1000)) > history_frame_bytes(_rows(1000, 'a')) * 2
++
++
++def test_journal_bytes_ensure_ascii_form():
++    """journal 层：ensure_ascii 紧凑序列化，entry=sequence/operation/payload（_apply:315 同形）。"""
++    rows = _rows(1000)
++    journal = {'pending': [{'sequence': 1, 'operation': 'compression.archive',
++                            'payload': _payload(rows)}],
++               'next_sequence': 2, 'scope': {}}
++    expected = len(json.dumps(journal, ensure_ascii=True, allow_nan=False,
++                              separators=(',', ':')).encode('utf-8'))
++    assert archive_journal_bytes(rows) == expected
++
++
++def test_journal_bytes_chinese_six_bytes_per_char():
++    """中文 ensure_ascii 6B/字符下限（\\uXXXX；A2b 14MB/2.3M chars≈×6.1 对齐）。"""
++    assert archive_journal_bytes(_rows(1000)) >= 6 * 1000
++
++
++def test_receipt_bytes_default_dumps_form():
++    """receipt 层：worker.persist 请求默认 json.dumps（ensure_ascii+空格分隔，:185 实测形态）。"""
++    rows = _rows(100)
++    params = {'session_id': '', 'epoch': 0,
++              **{'sequence': 1, 'operation': 'compression.archive', 'payload': _payload(rows)}}
++    request = json.dumps({'jsonrpc': '2.0', 'id': 0, 'method': 'worker.persist',
++                          'params': params})
++    assert archive_receipt_bytes(rows) == len(request.encode('utf-8'))
++
++
++# ---------- verdict 边界翻转 ----------
++
++def _flip_chars(byte_fn, target: int) -> int:
++    """使 byte_fn(中文×n) 首次达到 target 的最小 n（二分，确定性）。"""
++    lo, hi = 1, 8_000_000
++    while lo < hi:
++        mid = (lo + hi) // 2
++        if byte_fn(_rows(mid)) < target:
++            lo = mid + 1
++        else:
++            hi = mid
++    return lo
++
++
++def _verdict(rows):
++    return precheck_verdict(history_frame_bytes(rows), archive_journal_bytes(rows),
++                            archive_receipt_bytes(rows))
++
++
++def test_verdict_under_limit_passthrough():
++    v = _verdict(_rows(100))
++    assert not v['over_limit'] and v['reasons'] == []
++
++
++def test_verdict_flip_at_journal_margin():
++    """journal 安全边界：est<阈值不触发；est≥阈值触发 journal_limit。"""
++    target = int(JOURNAL_LIMIT_BYTES * JOURNAL_SAFETY)
++    n = _flip_chars(archive_journal_bytes, target)
++    v_under, v_over = _verdict(_rows(n - 1)), _verdict(_rows(n))
++    assert 'journal_limit' not in v_under['reasons']
++    assert 'journal_limit' in v_over['reasons'] and v_over['over_limit']
++
++
++def test_verdict_flip_at_frame_margin():
++    """帧层安全边界：est<阈值不触发；est≥阈值触发 frame_limit。"""
++    target = int(FRAME_LIMIT_BYTES * FRAME_SAFETY)
++    n = _flip_chars(history_frame_bytes, target)
++    v_under, v_over = _verdict(_rows(n - 1)), _verdict(_rows(n))
++    assert 'frame_limit' not in v_under['reasons']
++    assert 'frame_limit' in v_over['reasons'] and v_over['over_limit']
++
++
++# ---------- 维护预留生命周期 ----------
++
++@pytest.fixture
++def maint_db(tmp_path):
++    path = str(tmp_path / 'kanban-routes.db')
++    conn = sqlite3.connect(path)
++    conn.executescript(MAINTENANCE_SCHEMA)
++    conn.commit()
++    conn.close()
++    return path
++
++
++def test_reservation_acquire_held_release(maint_db):
++    token, row = try_acquire_maintenance(maint_db, 'fx', ROUTE, session_id='s1', task_id='t1')
++    assert token and row['attempt_count'] == 1 and row['state'] == 'running'
++    # 单飞：并发同路由第二卡 → 拒绝（busy 同款语义，卡保持 ready 不烧预算）
++    token2, _ = try_acquire_maintenance(maint_db, 'fx', ROUTE, session_id='s1', task_id='t2')
++    assert token2 is None
++    held = maintenance_held(maint_db, 'fx', ROUTE)
++    assert held is not None and held['state'] == 'running'
++    # 错 token 的 CAS 释放 → 拒绝
++    assert release_maintenance(maint_db, 'fx', ROUTE, token='wrong-token',
++                               outcome='success') is False
++    # 正确 token + success → 行删除 → 不再 held
++    assert release_maintenance(maint_db, 'fx', ROUTE, token=token, outcome='success') is True
++    assert maintenance_held(maint_db, 'fx', ROUTE) is None
++
++
++def test_reservation_failure_cooldown_and_budget(maint_db):
++    """失败→冷却（held 保持）→到期重试→预算耗尽→exhausted 终态。"""
++    for _ in range(MAINTENANCE_MAX_ATTEMPTS):
++        token, _row = try_acquire_maintenance(maint_db, 'fx', ROUTE, session_id='s1', task_id='t1')
++        assert token
++        assert release_maintenance(maint_db, 'fx', ROUTE, token=token,
++                                   outcome='compress_failed') is True
++        held = maintenance_held(maint_db, 'fx', ROUTE)
++        assert held is not None and held['state'] == 'cooldown'
++        # 冷却期内重试拒绝
++        token2, _ = try_acquire_maintenance(maint_db, 'fx', ROUTE, session_id='s1', task_id='t1')
++        assert token2 is None
++        # 推进冷却时间（免等待）
++        conn = sqlite3.connect(maint_db)
++        conn.execute("UPDATE maintenance_reservations SET next_attempt_at = 0 "
++                     "WHERE profile='fx' AND route_key=?", (ROUTE,))
++        conn.commit()
++        conn.close()
++    token, row = try_acquire_maintenance(maint_db, 'fx', ROUTE, session_id='s1', task_id='t1')
++    assert token is None
++    held = maintenance_held(maint_db, 'fx', ROUTE)
++    assert held is not None and held['state'] == 'exhausted'
++
++
++def test_reservation_expired_lease_reclaim(maint_db):
++    """租约过期回收：attempt+1、新 token、request_id 稳定（exact-retry 幂等防重复压缩）。"""
++    token, row = try_acquire_maintenance(maint_db, 'fx', ROUTE, session_id='s1', task_id='t1',
++                                         ttl_seconds=0.05)
++    assert token and row['request_id']
++    time.sleep(0.08)
++    # 过期 running 不再 held（竞态 claim 由原生 claim_gate 在受理侧串行化）
++    assert maintenance_held(maint_db, 'fx', ROUTE) is None
++    token2, row2 = try_acquire_maintenance(maint_db, 'fx', ROUTE, session_id='s1', task_id='t1')
++    assert token2 and token2 != token and row2['attempt_count'] == 2
++    assert row2['request_id'] == row['request_id']
++
++
++def test_reservation_route_isolation(maint_db):
++    """维护预留按 (profile, route_key) 隔离：不影响其他路由/其他 profile。"""
++    token, _ = try_acquire_maintenance(maint_db, 'fx', ROUTE, session_id='s1', task_id='t1')
++    assert token
++    assert maintenance_held(maint_db, 'fx', 'name:fx:other') is None
++    assert maintenance_held(maint_db, 'ruby', ROUTE) is None
++
++
++def test_maintenance_held_missing_db_is_not_held(tmp_path):
++    """读路径不建库：routes 库文件不存在 → None（保持 dry-run 纯读语义）。"""
++    import os
++    missing = str(tmp_path / 'no-routes.db')
++    assert maintenance_held(missing, 'fx', ROUTE) is None
++    assert not os.path.exists(missing)
++
++
++def test_clear_maintenance_recovery_path(maint_db):
++    """预检达标后的恢复路径：clear 无条件删行（人工 /compress 后 prescan 清路用）。"""
++    from hermes_cli.kanban_precompress import clear_maintenance
++    token, _ = try_acquire_maintenance(maint_db, 'fx', ROUTE, session_id='s1', task_id='t1')
++    assert token
++    assert release_maintenance(maint_db, 'fx', ROUTE, token=token,
++                               outcome='compress_failed') is True
++    assert maintenance_held(maint_db, 'fx', ROUTE) is not None  # cooldown 仍在
++    assert clear_maintenance(maint_db, 'fx', ROUTE) is True
++    assert maintenance_held(maint_db, 'fx', ROUTE) is None
++    assert clear_maintenance(maint_db, 'fx', ROUTE) is False  # 无行 → False
+-- 
+2.54.0 (Apple Git-157)
+
