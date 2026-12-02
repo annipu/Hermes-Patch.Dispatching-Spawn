@@ -97,72 +97,72 @@ def test_routes_db_path_env_pin_wins(routes_pin):
 
 def test_reserve_then_occupy(routes_pin):
     r = RouteReservations()
-    token, holder = r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id="t1")
+    token, holder = r.try_reserve(profile="alpha", route_key="name:A", board=None, task_id="t1")
     assert token is not None and holder is None
-    again, holder = r.try_reserve(profile="ruby", route_key="name:A", board="b2", task_id="t2")
+    again, holder = r.try_reserve(profile="alpha", route_key="name:A", board="b2", task_id="t2")
     assert again is None and holder is not None
     assert holder["task_id"] == "t1"
 
 
 def test_profiles_do_not_share_names(routes_pin):
     r = RouteReservations()
-    t1, _ = r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id="t1")
-    t2, _ = r.try_reserve(profile="rachael", route_key="name:A", board=None, task_id="t2")
+    t1, _ = r.try_reserve(profile="alpha", route_key="name:A", board=None, task_id="t1")
+    t2, _ = r.try_reserve(profile="beta", route_key="name:A", board=None, task_id="t2")
     assert t1 is not None and t2 is not None
 
 
 def test_release_is_token_cas(routes_pin):
     r = RouteReservations()
-    token, _ = r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id="t1")
-    assert r.release(profile="ruby", route_key="name:A", token="wrong-token") is False
-    assert r.find(profile="ruby", route_key="name:A") is not None
-    assert r.release(profile="ruby", route_key="name:A", token=token) is True
-    assert r.find(profile="ruby", route_key="name:A") is None
+    token, _ = r.try_reserve(profile="alpha", route_key="name:A", board=None, task_id="t1")
+    assert r.release(profile="alpha", route_key="name:A", token="wrong-token") is False
+    assert r.find(profile="alpha", route_key="name:A") is not None
+    assert r.release(profile="alpha", route_key="name:A", token=token) is True
+    assert r.find(profile="alpha", route_key="name:A") is None
 
 
 def test_bind_attempt_then_release_by_attempt(routes_pin):
     r = RouteReservations()
-    token, _ = r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id="t1")
-    assert r.bind_attempt(profile="ruby", route_key="name:A", task_id="t1", run_id=7,
+    token, _ = r.try_reserve(profile="alpha", route_key="name:A", board=None, task_id="t1")
+    assert r.bind_attempt(profile="alpha", route_key="name:A", task_id="t1", run_id=7,
                           claim_lock="lock-1", token=token) is True
-    assert r.verify_attempt(profile="ruby", route_key="name:A", task_id="t1", run_id=7,
+    assert r.verify_attempt(profile="alpha", route_key="name:A", task_id="t1", run_id=7,
                             claim_lock="lock-1") is True
-    assert r.verify_attempt(profile="ruby", route_key="name:A", task_id="t1", run_id=8,
+    assert r.verify_attempt(profile="alpha", route_key="name:A", task_id="t1", run_id=8,
                             claim_lock="lock-1") is False
-    assert r.verify_attempt(profile="ruby", route_key="name:A", task_id="t2", run_id=7,
+    assert r.verify_attempt(profile="alpha", route_key="name:A", task_id="t2", run_id=7,
                             claim_lock="lock-1") is False
-    assert r.release_attempt(profile="ruby", route_key="name:A", task_id="t1", run_id=7,
+    assert r.release_attempt(profile="alpha", route_key="name:A", task_id="t1", run_id=7,
                               claim_lock="lock-1") == 1
-    assert r.find(profile="ruby", route_key="name:A") is None
+    assert r.find(profile="alpha", route_key="name:A") is None
 
 
 def test_release_attempt_of_other_attempt_does_not_clear(routes_pin):
     r = RouteReservations()
-    token, _ = r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id="t1")
-    r.bind_attempt(profile="ruby", route_key="name:A", task_id="t1", run_id=7,
+    token, _ = r.try_reserve(profile="alpha", route_key="name:A", board=None, task_id="t1")
+    r.bind_attempt(profile="alpha", route_key="name:A", task_id="t1", run_id=7,
                    claim_lock="lock-1", token=token)
-    assert r.release_attempt(profile="ruby", route_key="name:A", task_id="t1", run_id=8) == 0
-    assert r.find(profile="ruby", route_key="name:A") is not None
+    assert r.release_attempt(profile="alpha", route_key="name:A", task_id="t1", run_id=8) == 0
+    assert r.find(profile="alpha", route_key="name:A") is not None
 
 
 def test_bind_session_normalises_identity(routes_pin):
     r = RouteReservations()
-    token, _ = r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id="t1")
-    r.bind_attempt(profile="ruby", route_key="name:A", task_id="t1", run_id=7,
+    token, _ = r.try_reserve(profile="alpha", route_key="name:A", board=None, task_id="t1")
+    r.bind_attempt(profile="alpha", route_key="name:A", task_id="t1", run_id=7,
                    claim_lock="lock-1", token=token)
-    assert r.bind_session(profile="ruby", route_key="name:A", session_id="s-1",
+    assert r.bind_session(profile="alpha", route_key="name:A", session_id="s-1",
                           task_id="t1", run_id=7, claim_lock="lock-1") is True
-    clash = r.find_by_session(profile="ruby", session_id="s-1")
+    clash = r.find_by_session(profile="alpha", session_id="s-1")
     assert [row["task_id"] for row in clash] == ["t1"]
-    assert r.find_by_session(profile="ruby", session_id="s-2") == []
+    assert r.find_by_session(profile="alpha", session_id="s-2") == []
 
 
 def test_bind_session_of_other_attempt_fails(routes_pin):
     r = RouteReservations()
-    token, _ = r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id="t1")
-    r.bind_attempt(profile="ruby", route_key="name:A", task_id="t1", run_id=7,
+    token, _ = r.try_reserve(profile="alpha", route_key="name:A", board=None, task_id="t1")
+    r.bind_attempt(profile="alpha", route_key="name:A", task_id="t1", run_id=7,
                    claim_lock="lock-1", token=token)
-    assert r.bind_session(profile="ruby", route_key="name:A", session_id="s-1",
+    assert r.bind_session(profile="alpha", route_key="name:A", session_id="s-1",
                           task_id="t9", run_id=9, claim_lock="lock-9") is False
 
 
@@ -175,19 +175,19 @@ def test_sweep_drops_terminal_runs_and_keeps_running(routes_pin, tmp_path, monke
     r = RouteReservations()
     with kbc.connect() as conn:
         # one task whose run stays running, one whose run is already closed
-        t_live = kb.create_task(conn, title="live", assignee="ruby")
-        t_dead = kb.create_task(conn, title="dead", assignee="ruby")
+        t_live = kb.create_task(conn, title="live", assignee="alpha")
+        t_dead = kb.create_task(conn, title="dead", assignee="alpha")
         live = kb.claim_task(conn, t_live)
         dead = kb.claim_task(conn, t_dead)
         kb.complete_task(conn, t_dead, summary="done", expected_run_id=dead.current_run_id)
         for task, run in ((t_live, live.current_run_id), (t_dead, dead.current_run_id)):
-            token, _ = r.try_reserve(profile="ruby", route_key=f"name:{task}", board=None, task_id=task)
-            r.bind_attempt(profile="ruby", route_key=f"name:{task}", task_id=task, run_id=run,
+            token, _ = r.try_reserve(profile="alpha", route_key=f"name:{task}", board=None, task_id=task)
+            r.bind_attempt(profile="alpha", route_key=f"name:{task}", task_id=task, run_id=run,
                            claim_lock="lock", token=token)
         removed = r.sweep_board(None, conn)
     assert removed == 1
-    assert r.find(profile="ruby", route_key=f"name:{t_live}") is not None
-    assert r.find(profile="ruby", route_key=f"name:{t_dead}") is None
+    assert r.find(profile="alpha", route_key=f"name:{t_live}") is not None
+    assert r.find(profile="alpha", route_key=f"name:{t_dead}") is None
 
 
 def test_sweep_drops_unbound_stale_reserve(routes_pin, tmp_path, monkeypatch):
@@ -197,15 +197,15 @@ def test_sweep_drops_unbound_stale_reserve(routes_pin, tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     kb.init_db()
     r = RouteReservations()
-    r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id="t1")
+    r.try_reserve(profile="alpha", route_key="name:A", board=None, task_id="t1")
     # age it past the unbound TTL
     import sqlite3 as _s
     with _s.connect(routes_pin) as conn:
-        conn.execute("UPDATE route_reservations SET created_at = created_at - 3600 WHERE profile='ruby'")
+        conn.execute("UPDATE route_reservations SET created_at = created_at - 3600 WHERE profile='alpha'")
     with kbc.connect() as conn:
         removed = r.sweep_board(None, conn)
     assert removed == 1
-    assert r.find(profile="ruby", route_key="name:A") is None
+    assert r.find(profile="alpha", route_key="name:A") is None
 
 
 def test_sweep_without_file_writes_nothing(routes_pin):
@@ -219,7 +219,7 @@ def test_concurrent_reserves_exactly_one_wins(routes_pin):
     from concurrent.futures import ThreadPoolExecutor
     r = RouteReservations()
     def attempt(i):
-        return r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id=f"t{i}")
+        return r.try_reserve(profile="alpha", route_key="name:A", board=None, task_id=f"t{i}")
     with ThreadPoolExecutor(max_workers=8) as ex:
         outcomes = list(ex.map(attempt, range(16)))
     tokens = [token for token, _ in outcomes if token is not None]
@@ -317,7 +317,7 @@ def board(tmp_path, monkeypatch, routes_pin):
 
 
 def _claimed_routed_card(conn, body="Session: A\n\nwork"):
-    tid = kb.create_task(conn, title="demo", assignee="ruby", body=body)
+    tid = kb.create_task(conn, title="demo", assignee="alpha", body=body)
     claimed = kb.claim_task(conn, tid)
     assert claimed is not None
     return tid, claimed
@@ -336,7 +336,7 @@ def test_frozen_route_roundtrip_and_metadata(board):
         tid, claimed = _claimed_routed_card(conn)
         run_id = claimed.current_run_id
         route = {"name": "A", "route_key": "name:A", "session_id": "s-1", "route_db": str(routes_pin),
-                 "profile": "ruby", "task_id": tid, "run_id": run_id, "claim_lock": claimed.claim_lock,
+                 "profile": "alpha", "task_id": tid, "run_id": run_id, "claim_lock": claimed.claim_lock,
                  "policy": {"cwd": "/tmp", "source": "kanban"}}
         with kb.write_txn(conn):
             write_frozen_route(conn, tid, run_id, route)
@@ -376,19 +376,19 @@ def test_release_route_after_result_clears_the_reservation(board, routes_pin):
         tid, claimed = _claimed_routed_card(conn)
         run_id = claimed.current_run_id
         r = RouteReservations()
-        token, _ = r.try_reserve(profile="ruby", route_key="name:A", board=None, task_id=tid)
-        r.bind_attempt(profile="ruby", route_key="name:A", task_id=tid, run_id=run_id,
+        token, _ = r.try_reserve(profile="alpha", route_key="name:A", board=None, task_id=tid)
+        r.bind_attempt(profile="alpha", route_key="name:A", task_id=tid, run_id=run_id,
                        claim_lock=claimed.claim_lock, token=token)
-        r.bind_session(profile="ruby", route_key="name:A", session_id="s-1",
+        r.bind_session(profile="alpha", route_key="name:A", session_id="s-1",
                        task_id=tid, run_id=run_id, claim_lock=claimed.claim_lock)
-        route = {"name": "A", "route_key": "name:A", "route_db": str(routes_pin), "profile": "ruby",
+        route = {"name": "A", "route_key": "name:A", "route_db": str(routes_pin), "profile": "alpha",
                  "task_id": tid, "run_id": run_id, "claim_lock": claimed.claim_lock, "session_id": "s-1"}
         with kb.write_txn(conn):
             write_frozen_route(conn, tid, run_id, route)
         context = {"db": str(kb.kanban_db_path()), "task_id": tid, "run_id": run_id,
                    "claim_lock": claimed.claim_lock}
         release_route_after_result(conn, context)
-        assert r.find(profile="ruby", route_key="name:A") is None
+        assert r.find(profile="alpha", route_key="name:A") is None
 
 
 def test_release_route_after_result_is_best_effort(board):

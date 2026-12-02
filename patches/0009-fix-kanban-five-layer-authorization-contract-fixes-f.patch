@@ -288,7 +288,7 @@ index 0f6097921e7..1cde06df614 100644
 +
 +    class _Source:
 +        platform = Platform.LOCAL
-+        user_id = 'uid:501'
++        user_id = 'uid:1000'
 +
 +    class _Live:
 +        source = _Source()

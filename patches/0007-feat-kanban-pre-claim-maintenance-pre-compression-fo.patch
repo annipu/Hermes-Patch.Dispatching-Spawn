@@ -407,7 +407,7 @@ index 00000000000..61e20c5a2bd
 +"""派卡前预压缩的容量度量与维护预留（Dispatching-Spawn v0.1.4 扩展）。
 +
 +带 ``Session:`` 头的路由卡在大型持久会话上撞三层容量限制（受控实证
-+``Review/t_outbox-ab-实验-20261201/``）：
++``内部隔离实验``）：
 +
 +- ws 帧 8MB（``_OwnerLink`` max_size；worker 启动加载历史的响应帧，UTF-8 形态）；
 +- worker journal 4MB（``_save`` ensure_ascii；``compression.archive`` 归档批次）；
@@ -443,7 +443,7 @@ index 00000000000..61e20c5a2bd
 +from contextlib import contextmanager
 +from typing import Optional
 +
-+# --- 三层容量限制（实测依据：Review/t_outbox-ab-实验-20261201/） ---
++# --- 三层容量限制（实测依据：内部隔离实验） ---
 +FRAME_LIMIT_BYTES = 8 * 1024 * 1024     # _OwnerLink max_size（runtime_session_store.py:159）
 +JOURNAL_LIMIT_BYTES = 4 * 1024 * 1024   # worker journal _save max_bytes
 +RECEIPT_LIMIT_BYTES = 4 * 1024 * 1024   # RECEIPT_PAYLOAD_MAX_BYTES（owner 侧契约常量）
@@ -782,7 +782,7 @@ index 00000000000..e6ef78aea90
 +    return spawn
 +
 +
-+def _create_routed(conn, body, assignee="ruby"):
++def _create_routed(conn, body, assignee="alpha"):
 +    return kb.create_task(conn, title="demo", assignee=assignee, body=body)
 +
 +
@@ -794,7 +794,7 @@ index 00000000000..e6ef78aea90
 +    routes_db = str(tmp_path / "kanban-routes.db")
 +    with kbc.connect() as conn:
 +        tid = _create_routed(conn, "Session: big-route\n\ndo the work")
-+        token, row = try_acquire_maintenance(routes_db, "ruby",
++        token, row = try_acquire_maintenance(routes_db, "alpha",
 +                                             route_key_for("big-route"),
 +                                             session_id="s-1", task_id=tid)
 +        assert token and row["state"] == "running"
@@ -819,10 +819,10 @@ index 00000000000..e6ef78aea90
 +    with kbc.connect() as conn:
 +        tid = _create_routed(conn, "Session: freed-route\n\ndo the work")
 +        key = route_key_for("freed-route")
-+        token, _ = try_acquire_maintenance(routes_db, "ruby", key,
++        token, _ = try_acquire_maintenance(routes_db, "alpha", key,
 +                                           session_id="s-1", task_id=tid)
 +        assert token
-+        assert release_maintenance(routes_db, "ruby", key, token=token,
++        assert release_maintenance(routes_db, "alpha", key, token=token,
 +                                   outcome="success") is True
 +        res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
 +        task = kb.get_task(conn, tid)
@@ -839,7 +839,7 @@ index 00000000000..e6ef78aea90
 +    routes_db = str(tmp_path / "kanban-routes.db")
 +    with kbc.connect() as conn:
 +        tid = _create_routed(conn, "Session: stuck-route\n\ndo the work")
-+        token, _ = try_acquire_maintenance(routes_db, "ruby",
++        token, _ = try_acquire_maintenance(routes_db, "alpha",
 +                                           route_key_for("stuck-route"),
 +                                           session_id="s-1", task_id=tid)
 +        assert token
@@ -847,7 +847,7 @@ index 00000000000..e6ef78aea90
 +        mconn = sqlite3.connect(routes_db)
 +        mconn.execute("UPDATE maintenance_reservations SET state='exhausted', "
 +                      "last_reason='still_over_limit', next_attempt_at=? "
-+                      "WHERE profile='ruby'", (time.time() + 86400.0,))
++                      "WHERE profile='alpha'", (time.time() + 86400.0,))
 +        mconn.commit()
 +        mconn.close()
 +        res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
@@ -870,7 +870,7 @@ index 00000000000..e9da8d4f229
 +诚实范围：结果处理逻辑（成功复检释放／失败退避／仍超限预算路径）、authority
 +注册表解析、expected_revision 栅栏重试。真实 mutate_session 链路（claim_gate/
 +收尾/授权）属隔离验收轮（另行报批）——该层契约经 fence 单测与 B 组 A/B 实验
-+实跑证据（Review/t_outbox-ab-实验-20261201/）共同覆盖。
++实跑证据（内部隔离实验）共同覆盖。
 +"""
 +from __future__ import annotations
 +
@@ -1077,7 +1077,7 @@ index 00000000000..380ccab6035
 +
 +诚实范围：本文件钉住三层编码形态（UTF-8 / ensure_ascii / 默认 json.dumps）、verdict
 +翻转逻辑与维护预留生命周期（token CAS/TTL/预算/退避）。真实尺寸与网关行为验证属
-+隔离验收轮（另行报批）。证据链：Review/t_outbox-ab-实验-20261201/（A2 帧层 ×3、
++隔离验收轮（另行报批）。证据链：内部隔离实验（A2 帧层 ×3、
 +A2b journal 层 ×6.1 实测）、agent/runtime_session_store.py（:185 请求序列化、:315
 +journal entry 组装、:159 max_size=8MB）。
 +"""
@@ -1272,7 +1272,7 @@ index 00000000000..380ccab6035
 +    token, _ = try_acquire_maintenance(maint_db, 'fx', ROUTE, session_id='s1', task_id='t1')
 +    assert token
 +    assert maintenance_held(maint_db, 'fx', 'name:fx:other') is None
-+    assert maintenance_held(maint_db, 'ruby', ROUTE) is None
++    assert maintenance_held(maint_db, 'alpha', ROUTE) is None
 +
 +
 +def test_maintenance_held_missing_db_is_not_held(tmp_path):

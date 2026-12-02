@@ -187,7 +187,7 @@ index e9da8d4f229..0f6097921e7 100644
 +    monkeypatch.setattr(_profiles, 'profile_exists', lambda name: True)
 +    kb2.init_db()
 +    with kbc2.connect() as conn:
-+        tid = kb2.create_task(conn, title='demo', assignee='ruby',
++        tid = kb2.create_task(conn, title='demo', assignee='alpha',
 +                              body='Session: stuck\n\nwork')
 +    row = {'state': 'exhausted', 'last_reason': 'still_over_limit', 'attempt_count': 3}
 +    km._mark_maintenance_required([tid], row)

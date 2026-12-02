@@ -2,7 +2,7 @@
 
 诚实范围：本文件钉住三层编码形态（UTF-8 / ensure_ascii / 默认 json.dumps）、verdict
 翻转逻辑与维护预留生命周期（token CAS/TTL/预算/退避）。真实尺寸与网关行为验证属
-隔离验收轮（另行报批）。证据链：Review/t_outbox-ab-实验-20261201/（A2 帧层 ×3、
+隔离验收轮（另行报批）。证据链：内部隔离实验（A2 帧层 ×3、
 A2b journal 层 ×6.1 实测）、agent/runtime_session_store.py（:185 请求序列化、:315
 journal entry 组装、:159 max_size=8MB）。
 """
@@ -197,7 +197,7 @@ def test_reservation_route_isolation(maint_db):
     token, _ = try_acquire_maintenance(maint_db, 'fx', ROUTE, session_id='s1', task_id='t1')
     assert token
     assert maintenance_held(maint_db, 'fx', 'name:fx:other') is None
-    assert maintenance_held(maint_db, 'ruby', ROUTE) is None
+    assert maintenance_held(maint_db, 'alpha', ROUTE) is None
 
 
 def test_maintenance_held_missing_db_is_not_held(tmp_path):

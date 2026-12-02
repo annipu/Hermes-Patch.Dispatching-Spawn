@@ -1,4 +1,4 @@
-"""Dispatching-Spawn patch: routed named-session cwd lifecycle (t_f747453d).
+"""Dispatching-Spawn patch: routed named-session cwd lifecycle (t_cwd001).
 
 A durable named session created by owner admission must not inherit the
 card's short-lived scratch workspace as its persistent cwd: the session

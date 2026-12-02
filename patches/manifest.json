@@ -36,7 +36,7 @@
       "path": "gateway/session_kanban.py",
       "status": "modified",
       "sha256_before": "fe5f3726a382c43cd5eff6ce2912d58240775731c34d737939fb491db32ef3df",
-      "sha256_after": "b31ef79ac2c17aede6aa357970c8d1e88ba294972ae0e678a662a6a4059bcb89"
+      "sha256_after": "28a16bfb5613d95c4f13e951288a4f84ad254c043b0426147034cc65bf5b60c3"
     },
     {
       "path": "gateway/session_managed_worker.py",
@@ -54,25 +54,25 @@
       "path": "tests/hermes_cli/test_kanban_session_route.py",
       "status": "new",
       "sha256_before": null,
-      "sha256_after": "cb718a1bd6d6f533062a98d92b6afe74c9afd36fd0c9852ca33436bdcbd49902"
+      "sha256_after": "e415e1866369d0b3613749e01f27c6ff43d210e2515d04bded78a64ecfddbc71"
     },
     {
       "path": "tests/hermes_cli/test_kanban_dispatch_session_route.py",
       "status": "new",
       "sha256_before": null,
-      "sha256_after": "47927ad5d076ef816fde5e6ae48299106ef1d75edd4de722d457b0b74b451218"
+      "sha256_after": "a11622507863a411f4bcf9697ab086ba9e20cd63745de6953c8ffb9e0109e00b"
     },
     {
       "path": "tests/hermes_cli/test_kanban_routed_session_cwd.py",
       "status": "new",
       "sha256_before": null,
-      "sha256_after": "f6339dc6d28e453124eb6fd822a854144e9d2edddcf40d6591ede3606b1c7dee"
+      "sha256_after": "60a2195f98d33b21e034734baaf0d6e9267dcf07755d47cd17df6241bfdd1bb9"
     },
     {
       "path": "hermes_cli/kanban_precompress.py",
       "status": "new",
       "sha256_before": null,
-      "sha256_after": "675672832b2c9d5209e72cb378bba1ac93d37c19063ac71e56637257072573df"
+      "sha256_after": "57e873aa44b8632514c382726a49b2a050da1485a5e7cfc113e652056dae0796"
     },
     {
       "path": "gateway/kanban_maintenance.py",
@@ -90,19 +90,19 @@
       "path": "tests/hermes_cli/test_kanban_precompress.py",
       "status": "new",
       "sha256_before": null,
-      "sha256_after": "553d1fad3974409a740abf67695586b1889ed571c01331216b1e7fbc00faabe2"
+      "sha256_after": "8d87fcc75570e068045e1857fe31ac7c2a2aca93afc30731a605ca64100efb63"
     },
     {
       "path": "tests/hermes_cli/test_kanban_dispatch_precompress.py",
       "status": "new",
       "sha256_before": null,
-      "sha256_after": "502c31ffd1b7829d42896629402a9d8f425484fe7ebacded3e6d2df3aad93385"
+      "sha256_after": "4bbe78168ca94f002dde018f0c0d2f91eefc8f9e2fabf573219daae21e0470f4"
     },
     {
       "path": "tests/hermes_cli/test_kanban_maintenance.py",
       "status": "new",
       "sha256_before": null,
-      "sha256_after": "13924fe68087d96be6a6725cc43397e37f6dca347e1f789ab2c8397379f38254"
+      "sha256_after": "06d812a9a1cdd8c8362f41468a6301398c89ad7a411eca301f0f4a2ca7e91899"
     }
   ]
 }

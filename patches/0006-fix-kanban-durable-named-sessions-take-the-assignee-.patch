@@ -2,7 +2,7 @@ From 2b6d3be5e32ad0d87942295fb3ab5fae66192f62 Mon Sep 17 00:00:00 2001
 From: "Hermes (Annipu)" <hermes@annipu.local>
 Date: Mon, 30 Nov 2026 15:53:23 +0800
 Subject: [PATCH] fix(kanban): durable named sessions take the assignee
- profile's stable workspace cwd (t_f747453d)
+ profile's stable workspace cwd (t_cwd001)
 
 A routed card's named session outlives the card, so its persistent cwd must
 not be the card's short-lived scratch workspace (removed on completion):
@@ -28,7 +28,7 @@ index 60411b6c9d1..4a3c8f20088 100644
      if ref is not None:
          return ref
 -    params = {'cwd': task.workspace_path} if task.workspace_path else {}
-+    # Dispatching-Spawn (t_f747453d): a durable named session must not inherit the
++    # Dispatching-Spawn (t_cwd001): a durable named session must not inherit the
 +    # card's short-lived scratch workspace as its persistent cwd — the session
 +    # outlives the card, and manual-continuation turns would be refused at
 +    # policy_scope once the scratch cleanup removes the folder. The stable cwd is
@@ -50,7 +50,7 @@ index 00000000000..3569156622a
 --- /dev/null
 +++ b/tests/hermes_cli/test_kanban_routed_session_cwd.py
 @@ -0,0 +1,108 @@
-+"""Dispatching-Spawn patch: routed named-session cwd lifecycle (t_f747453d).
++"""Dispatching-Spawn patch: routed named-session cwd lifecycle (t_cwd001).
 +
 +A durable named session created by owner admission must not inherit the
 +card's short-lived scratch workspace as its persistent cwd: the session

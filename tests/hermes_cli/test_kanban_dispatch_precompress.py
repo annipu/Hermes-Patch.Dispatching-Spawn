@@ -42,7 +42,7 @@ def _spawn_recorder(calls, *, pid=4242, fail=False):
     return spawn
 
 
-def _create_routed(conn, body, assignee="ruby"):
+def _create_routed(conn, body, assignee="alpha"):
     return kb.create_task(conn, title="demo", assignee=assignee, body=body)
 
 
@@ -54,7 +54,7 @@ def test_maintenance_held_card_skips_claim(tmp_path, monkeypatch):
     routes_db = str(tmp_path / "kanban-routes.db")
     with kbc.connect() as conn:
         tid = _create_routed(conn, "Session: big-route\n\ndo the work")
-        token, row = try_acquire_maintenance(routes_db, "ruby",
+        token, row = try_acquire_maintenance(routes_db, "alpha",
                                              route_key_for("big-route"),
                                              session_id="s-1", task_id=tid)
         assert token and row["state"] == "running"
@@ -79,10 +79,10 @@ def test_maintenance_released_route_dispatches(tmp_path, monkeypatch):
     with kbc.connect() as conn:
         tid = _create_routed(conn, "Session: freed-route\n\ndo the work")
         key = route_key_for("freed-route")
-        token, _ = try_acquire_maintenance(routes_db, "ruby", key,
+        token, _ = try_acquire_maintenance(routes_db, "alpha", key,
                                            session_id="s-1", task_id=tid)
         assert token
-        assert release_maintenance(routes_db, "ruby", key, token=token,
+        assert release_maintenance(routes_db, "alpha", key, token=token,
                                    outcome="success") is True
         res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
         task = kb.get_task(conn, tid)
@@ -99,7 +99,7 @@ def test_maintenance_exhausted_blocks_with_reason(tmp_path, monkeypatch):
     routes_db = str(tmp_path / "kanban-routes.db")
     with kbc.connect() as conn:
         tid = _create_routed(conn, "Session: stuck-route\n\ndo the work")
-        token, _ = try_acquire_maintenance(routes_db, "ruby",
+        token, _ = try_acquire_maintenance(routes_db, "alpha",
                                            route_key_for("stuck-route"),
                                            session_id="s-1", task_id=tid)
         assert token
@@ -107,7 +107,7 @@ def test_maintenance_exhausted_blocks_with_reason(tmp_path, monkeypatch):
         mconn = sqlite3.connect(routes_db)
         mconn.execute("UPDATE maintenance_reservations SET state='exhausted', "
                       "last_reason='still_over_limit', next_attempt_at=? "
-                      "WHERE profile='ruby'", (time.time() + 86400.0,))
+                      "WHERE profile='alpha'", (time.time() + 86400.0,))
         mconn.commit()
         mconn.close()
         res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))

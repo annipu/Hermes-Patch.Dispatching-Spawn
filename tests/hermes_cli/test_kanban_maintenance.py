@@ -3,7 +3,7 @@
 诚实范围：结果处理逻辑（成功复检释放／失败退避／仍超限预算路径）、authority
 注册表解析、expected_revision 栅栏重试。真实 mutate_session 链路（claim_gate/
 收尾/授权）属隔离验收轮（另行报批）——该层契约经 fence 单测与 B 组 A/B 实验
-实跑证据（Review/t_outbox-ab-实验-20261201/）共同覆盖。
+实跑证据（内部隔离实验）共同覆盖。
 """
 from __future__ import annotations
 
@@ -267,7 +267,7 @@ def test_authorize_local_owner_operator_gate(monkeypatch):
 
     class _Source:
         platform = Platform.LOCAL
-        user_id = 'uid:501'
+        user_id = 'uid:1000'
 
     class _Live:
         source = _Source()
@@ -337,7 +337,7 @@ def test_mark_maintenance_required_blocks_and_persists_event(tmp_path, monkeypat
     monkeypatch.setattr(_profiles, 'profile_exists', lambda name: True)
     kb2.init_db()
     with kbc2.connect() as conn:
-        tid = kb2.create_task(conn, title='demo', assignee='ruby',
+        tid = kb2.create_task(conn, title='demo', assignee='alpha',
                               body='Session: stuck\n\nwork')
     row = {'state': 'exhausted', 'last_reason': 'still_over_limit', 'attempt_count': 3}
     km._mark_maintenance_required([tid], row)

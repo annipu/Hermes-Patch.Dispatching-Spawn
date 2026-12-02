@@ -40,7 +40,7 @@ def _spawn_recorder(calls, *, pid=4242, fail=False):
     return spawn
 
 
-def _create_routed(conn, body, assignee="ruby"):
+def _create_routed(conn, body, assignee="alpha"):
     return kb.create_task(conn, title="demo", assignee=assignee, body=body)
 
 
@@ -53,7 +53,7 @@ def test_headerless_card_keeps_stock_spawn(tmp_path, monkeypatch):
         res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
         task = kb.get_task(conn, tid)
         events = [e.kind for e in kb.list_events(conn, tid)]
-    assert res.spawned == [(tid, "ruby", calls[0][1])]
+    assert res.spawned == [(tid, "alpha", calls[0][1])]
     assert task.status == "running"
     assert "skipped_session_route" not in events
     assert RouteReservations().path.exists() is False  # no routed card: no routes db at all
@@ -67,7 +67,7 @@ def test_routed_card_reserves_then_spawns(tmp_path, monkeypatch):
         tid = _create_routed(conn, "Session: GW宣传设计\n\nmake the poster")
         res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
         task = kb.get_task(conn, tid)
-        holder = RouteReservations().find(profile="ruby", route_key=route_key_for("GW宣传设计"))
+        holder = RouteReservations().find(profile="alpha", route_key=route_key_for("GW宣传设计"))
     assert res.spawned and res.skipped_session_route == []
     assert task.status == "running"
     assert holder is not None and holder["task_id"] == tid
@@ -135,7 +135,7 @@ def test_claim_lost_releases_reservation(tmp_path, monkeypatch):
         res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
         monkeypatch.setattr(kb, "claim_task", real_claim)
         task = kb.get_task(conn, tid)
-        holder = RouteReservations().find(profile="ruby", route_key=route_key_for("cas-route"))
+        holder = RouteReservations().find(profile="alpha", route_key=route_key_for("cas-route"))
     assert res.spawned == [] and task.status == "ready" and calls == []
     assert holder is None  # the CAS loss gave the reservation back
 
@@ -147,7 +147,7 @@ def test_spawn_failure_releases_reservation(tmp_path, monkeypatch):
     with kbc.connect() as conn:
         tid = _create_routed(conn, "Session: fail-route\n\nwork")
         res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls, fail=True))
-        holder = RouteReservations().find(profile="ruby", route_key=route_key_for("fail-route"))
+        holder = RouteReservations().find(profile="alpha", route_key=route_key_for("fail-route"))
     assert res.spawned == [] and res.skipped_session_route == []
     assert holder is None
 
@@ -161,7 +161,7 @@ def test_dry_run_reports_busy_but_writes_nothing(tmp_path, monkeypatch):
         res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls), dry_run=True)
         task = kb.get_task(conn, tid)
         events = [e.kind for e in kb.list_events(conn, tid)]
-    assert res.spawned == [(tid, "ruby", "")]  # dry run consumes the slot
+    assert res.spawned == [(tid, "alpha", "")]  # dry run consumes the slot
     assert res.skipped_session_route == []
     assert task.status == "ready" and calls == []
     assert "skipped_session_route" not in events
@@ -174,11 +174,11 @@ def test_dry_run_reports_busy_route_without_reserving(tmp_path, monkeypatch):
     calls = []
     with kbc.connect() as conn:
         tid = _create_routed(conn, "Session: dry-busy\n\nwork")
-        token, _ = RouteReservations().try_reserve(profile="ruby", route_key=route_key_for("dry-busy"),
+        token, _ = RouteReservations().try_reserve(profile="alpha", route_key=route_key_for("dry-busy"),
                                                     board=None, task_id="foreign-card")
         res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls), dry_run=True)
         task = kb.get_task(conn, tid)
-        RouteReservations().release(profile="ruby", route_key=route_key_for("dry-busy"), token=token)
+        RouteReservations().release(profile="alpha", route_key=route_key_for("dry-busy"), token=token)
     assert res.skipped_session_route == [(tid, "busy")]
     assert res.spawned == [] and task.status == "ready"
 
@@ -192,9 +192,9 @@ def test_sweep_frees_dead_reservation_on_tick(tmp_path, monkeypatch):
         kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
         # the worker finished and the run closed while the reservation leaked
         kb.complete_task(conn, dead, summary="done", expected_run_id=None, force=True)
-        assert RouteReservations().find(profile="ruby", route_key=route_key_for("dead-route")) is not None
+        assert RouteReservations().find(profile="alpha", route_key=route_key_for("dead-route")) is not None
         res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(calls))
-        holder = RouteReservations().find(profile="ruby", route_key=route_key_for("dead-route"))
+        holder = RouteReservations().find(profile="alpha", route_key=route_key_for("dead-route"))
     assert res.session_routes_swept == 1
     assert holder is None
 
